@@ -46,8 +46,17 @@
     if (!grid) return;
     var hasProgress = !!window.BEProgress;
     var html = '';
+    var prevModule = null;
+    var moduleDividers = {
+      1: '<div class="module-divider"><div class="module-divider-eyebrow">Module 1</div><div class="module-divider-title">Backend Engineering</div><div class="module-divider-sub">Phases 0 to 13 · from bits to testing and quality</div></div>',
+      2: '<div class="module-divider"><div class="module-divider-eyebrow">Module 2 starts here</div><div class="module-divider-title">AI Inference</div><div class="module-divider-sub">Phase 14 · first chapter: What Inference Is</div></div>'
+    };
     for (var i = 0; i < PHASES.length; i++) {
       var p = PHASES[i];
+      if (p.module && p.module !== prevModule) {
+        html += moduleDividers[p.module];
+        prevModule = p.module;
+      }
       var total = p.lessons.length;
       var done = 0;
       for (var j = 0; j < p.lessons.length; j++) {

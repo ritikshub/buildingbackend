@@ -10,7 +10,7 @@
 **_"When fishermen cannot go to sea, they repair nets."_**
 
 Learn how backends actually work, starting from zero.<br>
-**182 lessons · 14 phases · Python, standard library only.**
+**193 lessons · 2 modules · 15 phases · Python, standard library only.**
 
 Free. Open source. MIT. No paywall, no signup, no gated content.
 
@@ -129,8 +129,13 @@ so the sandbox never collides with anything you already run. `make help` lists t
 
 ## Contents
 
-Fourteen phases, all written, plus five capstone projects still to come. Click any
+Two modules: Module 1, Backend Engineering (Phases 0 to 13), and Module 2,
+AI Inference (Phase 14), fifteen phases in all and all written. Click any
 phase to expand its lesson list.
+
+## Module 1: Backend Engineering
+
+The foundation: how the machine, the network, and the data layer under every backend actually work, built by hand from raw bytes to a tested, observable system. Phases 0 to 13.
 
 <a id="phase-0"></a>
 ### Phase 0: Foundations `11 lessons`
@@ -442,20 +447,27 @@ never as chapters of their own.
 
 </details>
 
+## Module 2: AI Inference
+
+The backend side of AI: what serving a model actually computes, run like any other backend service. It assumes Module 1 (especially Phases 2, 3, 9, and 10); Lesson 01 is readable standalone as a taster.
+
 <details id="phase-14">
-<summary><b>Phase 14 — Capstone Projects</b> &nbsp;<code>5 projects</code>&nbsp; <em>Assemble everything into systems worth shipping — not written yet.</em></summary>
+<summary><b>Phase 14 — AI Inference</b> &nbsp;<code>11 lessons</code>&nbsp; <em>What serving a model actually computes, from the backend side: the autoregressive loop, a tiny transformer forward pass, KV cache and batching, sampling and streaming, quantization, an inference gateway, a BPE tokenizer trained from scratch, model-file formats, speculative decoding, embeddings and vector search, and structured output and tool calling, each built by hand in stdlib Python first.</em></summary>
 <br/>
 
-> **Not written yet.** These five are the roadmap for what comes after Phase 13 —
-> listed here so you can see where the curriculum is headed. Everything above is done.
-
-| # | Project | Combines | Lang |
+| # | Lesson | Type | Lang |
 |:---:|--------|:----:|------|
-| 01 | URL Shortener at Scale | P3 P4 P6 | Go |
-| 02 | A Rate-Limited Public API | P3 P8 P13 | Go |
-| 03 | Real-Time Chat Backend | P2 P7 P9 | TypeScript |
-| 04 | Event-Driven Order System | P7 P10 P11 | Go |
-| 05 | Distributed Job Scheduler | P9 P10 P13 | Rust |
+| 01 | [What Inference Is: From a Prompt to the Next Token](phases/14-ai-inference/01-what-inference-is/) | Build | Python |
+| 02 | [A Tiny Transformer Forward Pass](phases/14-ai-inference/02-tiny-transformer-forward-pass/) | Build | Python |
+| 03 | [KV Cache and Batching: Prefill and Decode](phases/14-ai-inference/03-kv-cache-and-batching/) | Build | Python |
+| 04 | [Sampling and Streaming Tokens](phases/14-ai-inference/04-sampling-and-streaming/) | Build | Python |
+| 05 | [Quantization and the Memory Bill](phases/14-ai-inference/05-quantization-and-the-memory-bill/) | Build | Python |
+| 06 | [Serving Inference Like a Backend](phases/14-ai-inference/06-serving-inference-like-a-backend/) | Build | Python |
+| 07 | [Tokenizers from Scratch: Byte-Pair Encoding](phases/14-ai-inference/07-tokenizers-from-scratch/) | Build | Python |
+| 08 | [Model Formats and Running a Real Model Locally](phases/14-ai-inference/08-model-formats-and-running-locally/) | Build | Python |
+| 09 | [Speculative Decoding: Draft, Verify, Repeat](phases/14-ai-inference/09-speculative-decoding/) | Build | Python |
+| 10 | [Embeddings and Vector Search](phases/14-ai-inference/10-embeddings-and-vector-search/) | Build | Python |
+| 11 | [Structured Output and Tool Calling](phases/14-ai-inference/11-structured-output-and-tool-calling/) | Build | Python |
 
 </details>
 

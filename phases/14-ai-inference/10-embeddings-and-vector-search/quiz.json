@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "check",
+    "question": "Why is cosine similarity computed on normalized embeddings?",
+    "options": [
+      "To make vectors smaller to store",
+      "Cosine measures direction (angle), not magnitude: normalizing to unit length makes the score a plain dot product and stops long documents from winning merely by having larger magnitude",
+      "Normalization encrypts the vectors",
+      "Cosine is undefined for unnormalized vectors"
+    ],
+    "correct": 1,
+    "explanation": "cos(a,b) = (a.b)/(|a||b|): with unit vectors the denominator is 1 and search is one dot product per candidate. Toy check: cos('cache','caching') = 0.50 vs cos('cache','queue') = -0.24, a direction statement independent of either word's length."
+  },
+  {
+    "stage": "check",
+    "question": "What does an IVF index do differently from brute-force search?",
+    "options": [
+      "It stores vectors compressed with a codec",
+      "It clusters vectors offline (k-means centroids), then at query time probes only the nearest cluster(s) and scans just their members -- trading a little recall for scanning far fewer candidates",
+      "It sorts documents alphabetically",
+      "It asks the embedding model to rank results"
+    ],
+    "correct": 1,
+    "explanation": "Toy measurement: 2 clusters, probe 1, scan 5 of 8 documents, exact top-1 still found. At 1e6 docs x 768 dims brute force costs 0.8G multiply-adds per query; IVF scans a small fraction. nprobe is the recall/cost dial, measured against brute force as ground truth."
+  },
+  {
+    "stage": "post",
+    "question": "Your ANN search with a tenant filter suddenly returns 2 results instead of the requested top-10. Most likely cause?",
+    "options": [
+      "The embedding model is too small",
+      "Post-filtering starvation: the index returned its approximate top-10 overall, the tenant filter then deleted 8 of them. Fix by over-fetching candidates, pre-filtering, or using filtered index modes -- and measure recall with filters on",
+      "Cosine similarity overflowed",
+      "The vectors were normalized twice"
+    ],
+    "correct": 1,
+    "explanation": "ANN search returns approximate neighbors from the whole corpus; applying a rare metadata filter afterwards can empty the page. This is the classic correctness trap of composed ANN + filters: design the composition (over-fetch, filtered HNSW, partition by tenant) and test the starved case explicitly."
+  },
+  {
+    "stage": "post",
+    "question": "The toy embedder (hashed trigrams) ranks 'indexing' near 'find rows fast without scanning' largely through shared spellings (ind/nde/dex). What does a trained embedding model add, and what stays identical?",
+    "options": [
+      "Nothing changes; spelling is all embeddings capture",
+      "Trained vectors place synonyms and related concepts near each other from context during training, beyond shared spelling. Identical: the geometry (cosine on normalized vectors), the index arithmetic, and the need to measure recall against brute force",
+      "Trained models remove the need for an index",
+      "Trained embeddings are not vectors"
+    ],
+    "correct": 1,
+    "explanation": "The toy borrows semantics from morphology (cache/caching at 0.50). Production embedding models learn token vectors from context so 'car' and 'automobile' neighbor each other. The serving stack above them (normalization, IVF/HNSW, recall measurement) is exactly the toy's, unchanged."
+  }
+]

@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "check",
+    "question": "How does BPE training build its vocabulary?",
+    "options": [
+      "A linguist hand-lists the most common words",
+      "Start from single bytes/characters, count adjacent pairs in a corpus, merge the most frequent pair into a new token, and repeat. The ordered merge list becomes the tokenizer",
+      "Split every word into letters and use character IDs directly",
+      "Download a dictionary of English words"
+    ],
+    "correct": 1,
+    "explanation": "In the toy run, merges chain: t+o -> to, to+k -> tok, +e -> toke, +n -> token, +s -> tokens. Encoding replays the merges in learned rank order, so frequent chunks become single tokens and rare words decompose into whatever pieces exist."
+  },
+  {
+    "stage": "check",
+    "question": "An unseen word like 'inference' (not in the toy merges) is encoded. What happens?",
+    "options": [
+      "An unknown-token error, like Lesson 01's regex tokenizer",
+      "It decomposes into smaller pieces ('i','n','f','e','re','n','c','e') via whatever merges apply -- byte-level BPE never fails, it just spends more tokens",
+      "It is skipped silently",
+      "The tokenizer downloads it from the internet"
+    ],
+    "correct": 1,
+    "explanation": "Starting from bytes guarantees coverage: every byte is a token, and merges only shorten common cases. Word-level tokenizers have no floor and produce ID -1 style failures (Lesson 01's capital-I demo); byte-level BPE degrades in length, not in correctness."
+  },
+  {
+    "stage": "post",
+    "question": "Why does a larger vocabulary help serving, and what does it cost?",
+    "options": [
+      "It helps nothing; vocabulary size is cosmetic",
+      "It shortens sequences: fewer tokens per text means fewer decode steps and less KV cache. It costs a larger embedding table (vocab x d_model parameters) and thinner training data per rare token",
+      "It makes the model smarter per token by definition",
+      "It reduces the need for a tokenizer file"
+    ],
+    "correct": 1,
+    "explanation": "Toy measurement: 54 characters become 33 tokens with just 10 merges, and production vocabularies (32k-256k) compress far harder. Each saved token is a decode step (Lesson 01) and a KV slot (Lesson 03) not spent -- paid for in embedding memory and tail-token quality."
+  },
+  {
+    "stage": "post",
+    "question": "Your English-tuned tokenizer bills a support product mostly in Hindi and Tamil logs by the character. What is the risk?",
+    "options": [
+      "None; compression is uniform across languages",
+      "Merges were learned mostly from English, so other scripts tokenize into more tokens per character -- users pay more per character and hit context limits sooner. Measure tokens-per-character on your actual traffic before pricing by character",
+      "The tokenizer will reject non-English text",
+      "Hindi text cannot be encoded in UTF-8 bytes"
+    ],
+    "correct": 1,
+    "explanation": "BPE merges reflect the training corpus's statistics. Byte-level coverage guarantees encodability, not efficiency: underrepresented scripts fragment into byte pieces, inflating token counts, cost, and latency. This is measurable in minutes (encode a sample of real traffic) and should be part of any per-character pricing decision."
+  }
+]

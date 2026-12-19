@@ -102,7 +102,7 @@ function parseReadme(content, roadmapStatuses) {
       }
       const roadmapKey = `Phase ${id}`;
       const phaseStatus = roadmapStatuses[roadmapKey]?.phaseStatus || 'planned';
-      currentPhase = { id, name: name.trim(), status: phaseStatus, desc, lessons: [] };
+      currentPhase = { id, module: id <= 13 ? 1 : 2, name: name.trim(), status: phaseStatus, desc, lessons: [] };
       phases.push(currentPhase);
       inLessonTable = false;
       continue;
@@ -113,7 +113,7 @@ function parseReadme(content, roadmapStatuses) {
       const id = parseInt(idStr);
       const roadmapKey = `Phase ${id}`;
       const phaseStatus = roadmapStatuses[roadmapKey]?.phaseStatus || 'planned';
-      currentPhase = { id, name: name.trim(), status: phaseStatus, desc: desc?.trim() || '', lessons: [] };
+      currentPhase = { id, module: id <= 13 ? 1 : 2, name: name.trim(), status: phaseStatus, desc: desc?.trim() || '', lessons: [] };
       phases.push(currentPhase);
       inLessonTable = false;
       continue;

@@ -5,18 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Building Backend</title>
   <link rel="icon" href="favicon-32.png" sizes="32x32">
-  <link rel="icon" href="favicon.svg?v=20260906c" type="image/svg+xml">
+  <link rel="icon" href="favicon.svg?v=20260925" type="image/svg+xml">
   <link rel="apple-touch-icon" href="favicon-180.png">
-  <meta name="description" content="Building Backend is a free, open-source curriculum that builds every core backend primitive by hand. 182 lessons across 14 phases. Sockets, an HTTP server, a B-tree, a message queue, a cache, a container, an orchestrator. Once, by hand.">
+  <meta name="description" content="Building Backend is a free, open-source curriculum that builds every core backend primitive by hand. 193 lessons across 2 modules and 15 phases. Sockets, an HTTP server, a B-tree, a message queue, a cache, a container, an orchestrator. Once, by hand.">
   <link rel="canonical" href="https://buildingbackend.vercel.app/">
   <meta property="og:title" content="Building Backend">
-  <meta property="og:description" content="182 lessons across 14 phases. Build every backend primitive by hand: sockets, an HTTP server, a B-tree, a message queue, a cache, a container, an orchestrator. All before any framework gets imported. Python, standard library only.">
+  <meta property="og:description" content="193 lessons across 2 modules and 15 phases. Build every backend primitive by hand: sockets, an HTTP server, a B-tree, a message queue, a cache, a container, an orchestrator. All before any framework gets imported. Python, standard library only.">
   <meta property="og:image" content="https://buildingbackend.vercel.app/og-image.png?v=4">
   <meta property="og:url" content="https://buildingbackend.vercel.app">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Building Backend">
-  <meta name="twitter:description" content="182 lessons across 14 phases. Build every backend primitive by hand, from a raw socket to a deployed fleet.">
+  <meta name="twitter:description" content="193 lessons across 2 modules and 15 phases. Build every backend primitive by hand, from a raw socket to a deployed fleet.">
   <meta name="twitter:image" content="https://buildingbackend.vercel.app/og-image.png?v=4">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -48,7 +48,7 @@
         "@type": "Course",
         "@id": "https://buildingbackend.vercel.app/#course",
         "name": "Building Backend",
-        "description": "182 lessons across 14 phases. Build the HTTP server, the B-tree, the message queue, the cache, the container, and the orchestrator by hand before any framework gets imported.",
+        "description": "193 lessons across 2 modules and 15 phases. Build the HTTP server, the B-tree, the message queue, the cache, the container, and the orchestrator by hand before any framework gets imported.",
         "provider": { "@id": "https://buildingbackend.vercel.app/#org" },
         "url": "https://buildingbackend.vercel.app",
         "isAccessibleForFree": true,
@@ -554,6 +554,39 @@
       margin-bottom: 32px;
     }
 
+    .module-divider {
+      margin: 56px 0 8px;
+      padding: 28px 0 20px;
+      border-top: 2px solid var(--ember);
+    }
+
+    .module-divider:first-child {
+      margin-top: 8px;
+    }
+
+    .module-divider-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--ember);
+      margin-bottom: 6px;
+    }
+
+    .module-divider-title {
+      font-family: var(--font-display);
+      font-size: 2rem;
+      line-height: 1.1;
+      color: var(--ink);
+    }
+
+    .module-divider-sub {
+      font-family: var(--font-body);
+      font-size: 0.95rem;
+      color: var(--ink-soft);
+      margin-top: 6px;
+    }
+
     .toc-list {
       display: flex;
       flex-direction: column;
@@ -901,8 +934,8 @@
         <span class="right">open source · MIT</span>
       </div>
       <h1 class="manual-title">Building Backend</h1>
-      <!-- Topic finder. Replaces the old static tagline: the same "182 lessons
-           across 14 phases" fact is now something you can act on rather than
+      <!-- Topic finder. Replaces the old static tagline: the same "193 lessons
+           across 15 phases" fact is now something you can act on rather than
            read. Every topic is listed before a single key is pressed, so the
            box doubles as a browsable table of contents. -->
       <div class="topicfind reveal" id="topicFind">
@@ -1031,7 +1064,7 @@
 
 
     <section class="toc container" id="contents">
-      <div class="toc-title reveal reveal--left">Curriculum · 14 phases · 182 lessons</div>
+      <div class="toc-title reveal reveal--left">Curriculum · 2 modules · 15 phases · 193 lessons</div>
       <div class="toc-subtitle reveal" style="--stagger-delay: 80ms;">Tap a phase to expand its lessons.</div>
       <div class="toc-list" id="phasesGrid"></div>
       <div class="legend">
@@ -1113,11 +1146,11 @@
     </div>
   </footer>
 
-  <script src="data.js?v=20260813m"></script>
+  <script src="data.js?v=20261219mod2"></script>
   <script src="progress.js?v=20260813d"></script>
   <script src="header.js?v=20260813d" defer></script>
   <script src="cmdpalette.js?v=20260813d" defer></script>
-  <script src="app.js?v=20260813m"></script>
+  <script src="app.js?v=20261219mod2"></script>
   <script>
   /**
    * Homepage topic finder.

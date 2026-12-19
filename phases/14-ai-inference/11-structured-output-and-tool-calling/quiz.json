@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "check",
+    "question": "What does grammar masking guarantee, and what does it not guarantee?",
+    "options": [
+      "It guarantees the answer is factually correct",
+      "It guarantees syntactic validity (only legal tokens can be sampled, so output parses by construction); it does not guarantee semantic validity, which schema validation must check separately",
+      "It guarantees the model will prefer valid tokens on its own",
+      "It guarantees a temperature of 0"
+    ],
+    "correct": 1,
+    "explanation": "Setting forbidden logits to -infinity makes their probability exactly zero, so the JSON shape cannot break (toy: parses AND validates after masking, where unmasked greedy picks 'probably' first). But 'Atlantis' at 2 or temp_c as the string '24' parse fine and are still wrong: meaning needs the schema layer."
+  },
+  {
+    "stage": "check",
+    "question": "A parsed object is {\"city\": \"Pune\", \"temp_c\": \"24\"}. Which layer rejects it and why?",
+    "options": [
+      "The grammar mask, during generation",
+      "Schema validation: temp_c must be a number, not a string. Syntax is valid JSON; semantics are not",
+      "The tokenizer",
+      "The repair loop's temperature setting"
+    ],
+    "correct": 1,
+    "explanation": "This is the lesson's core split. Constrained decoding can guarantee the braces, keys, and token shapes; types, enums, ranges, and missing keys are meaning, checked by validate() against the schema. Defense in depth means running both even when a provider promises structured output."
+  },
+  {
+    "stage": "post",
+    "question": "A repair loop retries a failed request that already executed a payment tool call. What is the danger and the standard fix?",
+    "options": [
+      "No danger; retries are always safe",
+      "The payment may execute twice. Side-effecting tools need idempotency keys (Phase 3) so a retry is a no-op replay, and retries should only re-ask for structure when no side effect has happened yet",
+      "The danger is only extra latency",
+      "Raise the temperature so the model apologizes"
+    ],
+    "correct": 1,
+    "explanation": "Repair loops are safe for reads and dangerous for writes. Bounded retries with error feedback fix parse failures cheaply (toy succeeds on attempt 3), but any tool that already ran must be idempotent before a retry is allowed near it. Meter retries too: each attempt is tokens and latency."
+  },
+  {
+    "stage": "post",
+    "question": "In tool calling, the model emits {\"name\": \"shell\", \"args\": {\"cmd\": \"rm -rf /\"}}. What should happen?",
+    "options": [
+      "Execute it, since the model requested it in valid JSON",
+      "Nothing executes: 'shell' is not in your registry allowlist, so the backend returns an error observation the model can read. Your registry, argument validation, timeouts, and least-privilege credentials decide what tools exist",
+      "Reject the whole conversation with a 500",
+      "Run it in a thread so it is safe"
+    ],
+    "correct": 1,
+    "explanation": "The model only ever proposes data; execution is entirely backend code. An allowlisted registry is the security boundary (Phase 8 least privilege applied to capabilities), arguments are validated like untrusted API input, and errors return as tool messages so the loop can recover within its max_steps bound."
+  }
+]

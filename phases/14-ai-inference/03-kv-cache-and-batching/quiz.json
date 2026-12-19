@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "check",
+    "question": "What does the KV cache store, and what does it save?",
+    "options": [
+      "It stores final answers so identical prompts return instantly",
+      "It stores each token's key and value vectors (per layer) the first time they are computed, so decode steps only compute K/V for the newest token instead of recomputing all previous ones. Same probabilities, far less computation, more memory",
+      "It stores the weights in a faster format",
+      "It stores user prompts for training"
+    ],
+    "correct": 1,
+    "explanation": "Once computed, token j's K/V never change as generation proceeds, so caching them is exact, not an approximation. In the toy run (20-token prompt, 30 generated): naive computes 1,035 K/V vectors, cached computes 50, a 20.7x cut that grows quadratically with length. Attention reads are essentially unchanged; the saving is recomputation, paid for in memory."
+  },
+  {
+    "stage": "check",
+    "question": "Why is decode bandwidth-bound while prefill is compute-bound?",
+    "options": [
+      "Prefill processes all prompt tokens in parallel in large matmuls, so arithmetic throughput is the limit. Decode produces one token per step per sequence, so the hardware mostly streams the full weights from memory once per token -- Lesson 01's bill",
+      "Decode is slower because of network latency",
+      "Prefill uses the KV cache, decode does not",
+      "They are the same regime; the split is only historical"
+    ],
+    "correct": 0,
+    "explanation": "Prefill: n known tokens, one parallel operation over all of them. Decode: token N+1 is unknowable until step N finishes, so each step is a small matrix-vector product whose cost is dominated by reading the weights. TTFT is mostly prefill (plus queueing); tokens/second is decode's bandwidth story."
+  },
+  {
+    "stage": "post",
+    "question": "A 32-layer, d_model=4096 model in fp16 serves 32 concurrent sequences with 8,000-token contexts. Roughly how much KV-cache memory is that, using 0.5 MiB per token?",
+    "options": [
+      "About 4 GiB, the same as one sequence",
+      "About 125 GiB (32 x 8,000 x 0.5 MiB), on top of the weights -- usually the real capacity limit",
+      "About 14 GiB, equal to the weights",
+      "About 0.5 MiB total, because the cache is shared across users"
+    ],
+    "correct": 1,
+    "explanation": "KV bytes = layers x 2 x tokens x d_model x bytes-per-value = 32 x 2 x 4096 x 2 bytes per token, about 0.5 MiB. At 8k context one sequence is 3.91 GiB; 32 sequences are 125.0 GiB. Prefix sharing can deduplicate identical prefixes, but distinct conversations do not share cache."
+  },
+  {
+    "stage": "post",
+    "question": "In the slot simulation (max_batch=3), request 5 arrived at tick 9 and was admitted at tick 27. What does that 18-tick wait represent operationally?",
+    "options": [
+      "Prefill time for its 35-token prompt",
+      "Queueing delay for a decode slot: all 3 slots were busy with earlier requests. Admission wait lands directly in time-to-first-token, which is why engines use continuous (per-step) admission instead of static batches",
+      "A network timeout retry",
+      "KV cache eviction cost"
+    ],
+    "correct": 1,
+    "explanation": "This is Phase 9 queueing in inference clothes: arrivals contend for a fixed number of concurrent slots, and waiting time is part of perceived latency. Continuous batching frees a slot the tick a sequence finishes; static batching would hold slots until the longest sequence in the batch finished, worsening waits."
+  }
+]

@@ -6,6 +6,8 @@ their shape.
 
 **Legend:** ✅ Complete &nbsp;·&nbsp; 🚧 In Progress &nbsp;·&nbsp; ⬚ Planned
 
+## Module 1: Backend Engineering
+
 ## Phase 0: Foundations — ✅ (~8 hours)
 
 | # | Lesson | Status | Est. |
@@ -362,12 +364,32 @@ of it on purpose and ablates each defence to see what it was actually worth.
 | 14 | Chaos Engineering & Testing in Production | ✅ | ~80 min |
 | 15 | Capstone: A Suite That Catches Real Bugs | ✅ | ~120 min |
 
-## Phase 14: Capstone Projects — ⬚ (~40 hours)
+## Module 2: AI Inference
 
-| # | Project | Status | Est. |
+## Phase 14: AI Inference — ✅ (~13 hours)
+
+The backend side of AI: not training, not agents, but what a serving stack actually
+computes when a request arrives. The spine is the same as everywhere else:
+build the loop by hand in stdlib Python, then meet the production tool. Lesson 01
+builds a counted bigram model end to end (tokenizer, weight matrix, softmax,
+greedy vs sampled decoding, the autoregressive loop) and prices it: parameters
+are bytes, and every token reads them all. Later lessons attack that bill with
+the tools of Phases 4, 9, 10 and 12: a tiny transformer forward pass, the KV
+cache and continuous batching, sampling and streaming, quantization, serving
+inference with admission control, metrics, and per-token cost, a BPE tokenizer
+trained from scratch, model-file formats, speculative decoding, embeddings and vector search, and structured output and tool calling.
+
+| # | Lesson | Status | Est. |
 |---|--------|--------|------|
-| 01 | URL Shortener at Scale | ⬚ | ~8 hours |
-| 02 | A Rate-Limited Public API | ⬚ | ~8 hours |
-| 03 | Real-Time Chat Backend | ⬚ | ~8 hours |
-| 04 | Event-Driven Order System | ⬚ | ~8 hours |
-| 05 | Distributed Job Scheduler | ⬚ | ~8 hours |
+| 01 | What Inference Is: From a Prompt to the Next Token | ✅ | ~60 min |
+| 02 | A Tiny Transformer Forward Pass | ✅ | ~75 min |
+| 03 | KV Cache and Batching: Prefill and Decode | ✅ | ~75 min |
+| 04 | Sampling and Streaming Tokens | ✅ | ~60 min |
+| 05 | Quantization and the Memory Bill | ✅ | ~60 min |
+| 06 | Serving Inference Like a Backend | ✅ | ~75 min |
+| 07 | Tokenizers from Scratch: Byte-Pair Encoding | ✅ | ~60 min |
+| 08 | Model Formats and Running a Real Model Locally | ✅ | ~75 min |
+| 09 | Speculative Decoding: Draft, Verify, Repeat | ✅ | ~75 min |
+| 10 | Embeddings and Vector Search | ✅ | ~75 min |
+| 11 | Structured Output and Tool Calling | ✅ | ~90 min |
+

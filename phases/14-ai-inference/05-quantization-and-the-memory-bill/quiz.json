@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "check",
+    "question": "In symmetric quantization, what is the scale and how is a weight stored?",
+    "options": [
+      "The scale is the mean weight; weights are stored as decimals",
+      "Scale = max|w| divided by the level range (127 for int8 here); each weight is stored as the nearest integer to w/scale, clamped to range, and rebuilt as q x scale inside the kernel",
+      "Weights are stored as percentages of the largest weight",
+      "The scale is random per weight"
+    ],
+    "correct": 1,
+    "explanation": "One float (the scale) plus small integers replaces each fp16/fp32 weight. Dequantization q x scale is fused into the matmul, so the saving is bytes read per token -- which, per Lesson 01, is time."
+  },
+  {
+    "stage": "check",
+    "question": "On the toy matrix (median |w| = 0.67, three outliers near 30), why is int4-per-tensor so bad (rel. error 0.762) while int4-per-row reaches 0.180?",
+    "options": [
+      "Int4 cannot represent Gaussian weights at all",
+      "One shared scale must stretch to cover the 30.0 outlier (step ~4.3), so typical weights round to a grid coarser than themselves. Per-row scales quarantine each outlier to its own row for one float per row",
+      "Per-row scales use more bits per weight",
+      "The outliers are removed before per-row quantization"
+    ],
+    "correct": 1,
+    "explanation": "Mean error for int4-per-tensor is 0.775 -- larger than the median weight. Granularity of the scale, not bit count alone, is the main quality knob, and it costs ~0.006% overhead here. Production formats use per-group scales for the same reason."
+  },
+  {
+    "stage": "post",
+    "question": "A 7B model in int4 occupies 3.5 GB. At an assumed 100 GB/s memory bandwidth, what is the single-user tokens/second ceiling, and why does output cosine (0.98) matter more than weight error?",
+    "options": [
+      "About 28.6 tok/s (100 GB/s / 3.5 GB per token). Cosine matters because downstream softmax consumes relative logits of matvec outputs; if output direction is preserved, behavior mostly survives even though every weight moved",
+      "About 7 tok/s, unchanged by quantization",
+      "About 28.6 tok/s, set by network bandwidth",
+      "Unbounded, because int4 removes the need to read weights"
+    ],
+    "correct": 0,
+    "explanation": "Each token still reads nearly all weights once; quantization shrinks what 'all weights' weighs. Output-direction fidelity (cosine 0.9799 for int4-per-row vs 0.6634 per-tensor) explains why quantized models remain usable: errors average over thousands of weights per output."
+  },
+  {
+    "stage": "post",
+    "question": "Your team downloads a 4-bit model file and it loads fine but answers noticeably worse. Name two silent failure candidates quantization introduces:",
+    "options": [
+      "Too much RAM and a slow disk",
+      "A per-tensor (or too-coarse) scale letting outliers crush precision, and packing/offset bugs (bias, nibble order) that corrupt values without crashing -- both invisible until evals/perplexity are compared against fp16",
+      "The tokenizer changed and the temperature is wrong",
+      "Quantization always degrades quality equally, so nothing can be diagnosed"
+    ],
+    "correct": 1,
+    "explanation": "Quantization failures are quality bugs, not crashes: coarse scales (toy: rel. err 0.762) and packing mismatches both pass a load test. The defense is the Part B checklist -- know the granularity, verify round-trips, and gate on held-out perplexity/task evals before serving."
+  }
+]

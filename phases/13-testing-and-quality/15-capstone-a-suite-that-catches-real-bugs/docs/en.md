@@ -775,4 +775,4 @@ And whatever else you do, write the golden invoice. One check, an oracle from ou
 - **Redundant is not useless, and it is a claim about today.** Layers 1 and 3 have a drop-one value of **0** and the frontier is flat from **185.05 s to the full 195.36 s** — the last 10.31 seconds buy nothing. At 8.75 and 1.56 seconds they are 5% of the runtime, and they are what still works on the day the expensive layers are too slow to run per-commit.
 - **Suite growth is a trust decay you have already budgeted for by accident.** This suite is green **79.42%** of the time on a clean tree and a red build carries **1.908 bits**. At **10×** the check count that is **0.005 bits** and at **20×** it is **−0.126** — the same 90.3% detection, delivered through a channel nobody reads, with layer 9 alone red **78.1%** of the time.
 
-**Next comes Phase 14: Capstone Projects — five end-to-end systems that put all thirteen phases to work.**
+**Next comes Module 2: AI Inference (Phase 14), serving a model from the backend side one token at a time.**

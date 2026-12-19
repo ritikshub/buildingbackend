@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "check",
+    "question": "How does speculative decoding verify a draft block with only one target pass?",
+    "options": [
+      "It runs the target k times in parallel threads",
+      "The drafted tokens are all known upfront, so the target processes them in ONE parallel forward pass (the prefill regime) instead of k sequential decode steps -- gaining up to k+1 tokens (with bonus) per expensive pass",
+      "It compares the draft's text to a cached answer",
+      "It skips verification when the draft is confident"
+    ],
+    "correct": 1,
+    "explanation": "Sequential dependency applies to GENERATING unknown tokens; verifying known tokens is parallelizable. Toy result: 24 tokens in 8 target passes (3.0x) at k=4, because each verification pass covers a whole block. The draft still pays sequentially -- it is simply much cheaper per token."
+  },
+  {
+    "stage": "check",
+    "question": "Draft distribution q gives token x probability 0.50; target p gives it 0.30. With what probability is a drafted x accepted, and where does a rejection's replacement come from?",
+    "options": [
+      "Always accepted; replacement from q",
+      "min(1, p/q) = 0.60 accepted; on rejection, sample from the adjusted residual max(0, p-q) normalized -- which makes the final distribution exactly the target's",
+      "0.30 accepted; replacement is the target argmax",
+      "Never accepted when q > p"
+    ],
+    "correct": 1,
+    "explanation": "Tokens the draft overrates are accepted only partially, and the residual resample covers exactly the mass the draft under-offered. The correction is what makes speculative decoding lossless: the draft influences speed, never statistics. Toy worked example prints all three acceptance probabilities."
+  },
+  {
+    "stage": "post",
+    "question": "Acceptance falls from 80% to 20% after a domain shift (support tickets -> legal contracts). What happens to speedup, and what should the gateway do?",
+    "options": [
+      "Speedup is unchanged; acceptance does not matter",
+      "Most draft blocks are rejected at position 1-2, so target passes per token climb back toward naive while draft compute is wasted -- speedup collapses. Monitor acceptance per traffic class (Lesson 06 metrics) and disable speculation there or retrain/replace the draft",
+      "Increase k to compensate",
+      "Raise temperature to restore acceptance"
+    ],
+    "correct": 1,
+    "explanation": "Economics: saved target passes must outweigh draft calls plus discarded work. At 20% acceptance the block rarely survives its first token, so each expensive pass yields ~1 token as in naive decoding, plus overhead. Acceptance is a first-class serving metric with a kill switch."
+  },
+  {
+    "stage": "post",
+    "question": "After enabling speculative decoding, sampled answers differ from before but eval scores are statistically unchanged. A colleague calls this a quality bug. Who is right?",
+    "options": [
+      "The colleague: identical outputs are required for correctness",
+      "Neither: the acceptance correction guarantees the same DISTRIBUTION as target-only sampling, not the same random draws. Different samples with unchanged eval statistics is the expected, correct behavior",
+      "The colleague, unless temperature was 0 (greedy, where speculative and naive must match token-for-token)",
+      "Both: outputs must differ AND scores must drop"
+    ],
+    "correct": 1,
+    "explanation": "Speculative sampling is distribution-preserving by construction (the min(1,p/q) + residual argument). Random draws consume differently, so text differs while statistics match -- exactly the toy's two unlike-yet-equally-target-distributed generations. In greedy mode the paths do coincide token-for-token."
+  }
+]

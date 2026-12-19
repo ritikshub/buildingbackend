@@ -1,0 +1,50 @@
+[
+  {
+    "stage": "check",
+    "question": "What are the three sections of a safetensors file?",
+    "options": [
+      "Compressed zip archive of Python classes",
+      "8-byte little-endian header length, a JSON header (per tensor: dtype, shape, data_offsets), then raw tensor bytes in header order",
+      "A pickle stream, a checksum, and a signature",
+      "Tokenizer, weights, and config in separate files"
+    ],
+    "correct": 1,
+    "explanation": "Toy measurement: 302 bytes = 8 + 198 JSON + 96 data. In a real 4 GB model the JSON is kilobytes because it scales with tensor count, not parameter count. File size is sum(elements x dtype bytes) + header -- Chapter 1's arithmetic."
+  },
+  {
+    "stage": "check",
+    "question": "Why do serving engines mmap model files instead of reading them fully into RAM at startup?",
+    "options": [
+      "mmap compresses the weights",
+      "The OS maps the file and pages in only the regions touched: parse the header, slice the tensors you use now, leave the rest on disk. Faster startup and less memory pressure",
+      "mmap avoids needing the header",
+      "RAM cannot hold model files"
+    ],
+    "correct": 1,
+    "explanation": "In the toy, loading 'embed' touched 48 of 96 data bytes; 'head' was never paged in. The same trick at scale is why multi-GB models start quickly and why untouched weights cost no RAM until generation actually reaches them."
+  },
+  {
+    "stage": "post",
+    "question": "A community page offers a model checkpoint as a .pt file. What is the correct handling?",
+    "options": [
+      "torch.load it immediately; PyTorch files are safe",
+      "Treat it as untrusted code execution: pickle checkpoints can embed arbitrary code that runs on load. Prefer a safetensors/GGUF artifact from the publisher, verify its SHA-256, and only load pickle from sources you fully trust",
+      "Rename it to .safetensors to make it safe",
+      "Load it in a sandbox with network disabled and it is fine"
+    ],
+    "correct": 1,
+    "explanation": "Safety is structural: safetensors data sections contain only numbers described by JSON, leaving nowhere for code to hide. Pickle reconstruction executes embedded code by design. Format choice is a security decision, not a preference."
+  },
+  {
+    "stage": "post",
+    "question": "GGUF vs safetensors: what is the practical distinction?",
+    "options": [
+      "They are identical formats with different names",
+      "Safetensors is the interchange format (frameworks, training); GGUF is a serving format bundling metadata, tokenizer, and quantized blocks in one file for llama.cpp-class local runners. You typically convert safetensors -> GGUF to run locally",
+      "GGUF is for training, safetensors is only for phones",
+      "GGUF files are encrypted; safetensors are not"
+    ],
+    "correct": 1,
+    "explanation": "Both are containers of numbers with headers; they differ in audience. GGUF trades interchange purity for one-file local convenience (quantization blocks from Lesson 05 included). Either way, Lessons 01-02's loop is what executes inside."
+  }
+]
