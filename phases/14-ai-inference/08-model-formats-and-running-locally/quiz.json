@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "What are the three sections of a safetensors file?",
+    "question": "How can you list all matrices in a 269 MB safetensors file while downloading only 30 KB?",
     "options": [
-      "Compressed zip archive of Python classes",
-      "8-byte little-endian header length, a JSON header (per tensor: dtype, shape, data_offsets), then raw tensor bytes in header order",
-      "A pickle stream, a checksum, and a signature",
-      "Tokenizer, weights, and config in separate files"
+      "The names are part of the URL",
+      "Read the last 30 KB, because the index is written when the file is closed",
+      "The table of contents is at the start, so request just those bytes",
+      "Ask the server to unzip it"
     ],
-    "correct": 1,
-    "explanation": "Toy measurement: 302 bytes = 8 + 198 JSON + 96 data. In a real 4 GB model the JSON is kilobytes because it scales with tensor count, not parameter count. File size is sum(elements x dtype bytes) + header -- Chapter 1's arithmetic."
+    "correct": 2,
+    "explanation": "The first 8 bytes give the length of the JSON header, and the header follows directly. An HTTP range request fetches exactly that part."
   },
   {
     "stage": "check",
-    "question": "Why do serving engines mmap model files instead of reading them fully into RAM at startup?",
+    "question": "A program opens a 4 GB model with mmap and is ready at once. What has happened?",
     "options": [
-      "mmap compresses the weights",
-      "The OS maps the file and pages in only the regions touched: parse the header, slice the tensors you use now, leave the rest on disk. Faster startup and less memory pressure",
-      "mmap avoids needing the header",
-      "RAM cannot hold model files"
+      "The model was already in memory, left there by the previous program that used it",
+      "Nothing has been read yet; pages load when they are first used",
+      "The file was compressed",
+      "Only the largest matrix was loaded"
     ],
     "correct": 1,
-    "explanation": "In the toy, loading 'embed' touched 48 of 96 data bytes; 'head' was never paged in. The same trick at scale is why multi-GB models start quickly and why untouched weights cost no RAM until generation actually reaches them."
+    "explanation": "mmap makes the file look like memory. The disk reading still happens, on first use, which is why the first request after a restart is slow."
   },
   {
     "stage": "post",
-    "question": "A community page offers a model checkpoint as a .pt file. What is the correct handling?",
+    "question": "Why is a pickle checkpoint from a stranger dangerous?",
     "options": [
-      "torch.load it immediately; PyTorch files are safe",
-      "Treat it as untrusted code execution: pickle checkpoints can embed arbitrary code that runs on load. Prefer a safetensors/GGUF artifact from the publisher, verify its SHA-256, and only load pickle from sources you fully trust",
-      "Rename it to .safetensors to make it safe",
-      "Load it in a sandbox with network disabled and it is fine"
+      "It can make Python call any function while it loads",
+      "It may contain wrong numbers that make the model give bad answers",
+      "It uses more memory",
+      "It cannot be checked with a hash"
     ],
-    "correct": 1,
-    "explanation": "Safety is structural: safetensors data sections contain only numbers described by JSON, leaving nowhere for code to hide. Pickle reconstruction executes embedded code by design. Format choice is a security decision, not a preference."
+    "correct": 0,
+    "explanation": "Pickle rebuilds objects and may call functions to do so. In the lesson, merely loading a file printed a message from inside that file."
   },
   {
     "stage": "post",
-    "question": "GGUF vs safetensors: what is the practical distinction?",
+    "question": "A model comes as GGUF, which is not pickle. Is it safe to run without a second thought?",
     "options": [
-      "They are identical formats with different names",
-      "Safetensors is the interchange format (frameworks, training); GGUF is a serving format bundling metadata, tokenizer, and quantized blocks in one file for llama.cpp-class local runners. You typically convert safetensors -> GGUF to run locally",
-      "GGUF is for training, safetensors is only for phones",
-      "GGUF files are encrypted; safetensors are not"
+      "Yes, it only contains numbers",
+      "Yes, if it is quantized",
+      "No, GGUF files are pickles inside, so loading one runs code in exactly the same way as a .pt file",
+      "No, it also carries text such as a chat template, which is input from a stranger"
     ],
-    "correct": 1,
-    "explanation": "Both are containers of numbers with headers; they differ in audience. GGUF trades interchange purity for one-file local convenience (quantization blocks from Lesson 05 included). Either way, Lessons 01-02's loop is what executes inside."
+    "correct": 3,
+    "explanation": "A 2024 vulnerability (CVE-2024-34359) let a malicious chat template inside a GGUF file run code. Keep the software up to date, check hashes, and prefer known publishers."
+  },
+  {
+    "stage": "post",
+    "question": "The plain Python version takes about 2 seconds per token for a 269 MB model. What is the bottleneck?",
+    "options": [
+      "Memory bandwidth, as it is on a large GPU",
+      "The disk",
+      "Python doing the multiplications one at a time",
+      "The tokenizer"
+    ],
+    "correct": 2,
+    "explanation": "It stores each weight as 4 bytes and so moves 0.54 GB per token, about 0.27 GB per second, far less than the memory can deliver, so memory is not the limit here. On a GPU the arithmetic is so fast that memory becomes the limit."
   }
 ]

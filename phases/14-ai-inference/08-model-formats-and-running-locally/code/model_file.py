@@ -6,7 +6,8 @@ in the safetensors layout -- 8-byte little-endian header length, a JSON
 header mapping tensor names to dtype/shape/data_offsets, then the raw
 tensor bytes -- and reads them back through mmap, touching only the
 bytes of the tensor it actually uses. Then runs a toy next-token step
-with the loaded weights.
+with the loaded weights, and shows why pickle checkpoints were dropped.
+real_model.py, next to this file, does the same with a real model.
 
 Docs: docs/en.md (Phase 14, Lesson 08). Standard library only.
 Run:
@@ -18,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import mmap
+import pickle
 import random
 import struct
 import tempfile
@@ -59,6 +61,25 @@ def write_model_file(path, tensors):
     return header_bytes
 
 
+def check(info, data_bytes):
+    """Validate one F16 header entry before trusting its offsets."""
+    lo, hi = info["data_offsets"]
+    if not 0 <= lo <= hi <= data_bytes:
+        return "REJECTED: offsets outside the data section"
+    if math.prod(info["shape"]) * 2 != hi - lo:
+        return "REJECTED: shape x 2 bytes is not the slice length"
+    return "ok"
+
+
+class Booby:
+    """A 'checkpoint' whose bytes tell pickle to CALL something on load.
+    Here it is print(); an attacker would pick os.system."""
+
+    def __reduce__(self):
+        return (print, ("  >>> this line was printed by the FILE,"
+                        " while it was being loaded",))
+
+
 def main():
     print("Phase 14 · Lesson 08 · Model Formats and Running Locally")
     print("standard library only; a real file, written then mmap-read")
@@ -79,7 +100,7 @@ def main():
         print(f"  file size: {total} bytes = 8 (length prefix) +"
               f" {len(header_bytes)} (JSON header) + {data_bytes} (tensor data)")
         print(f"  header is {len(header_bytes) / total:.0%} of this toy file;"
-              " in a 4 GB real model the same JSON is a few KB -- the")
+              " in a 4 GB real model the same JSON is tens of KB -- the")
         print("  data section IS the file, which is why mmap (next) matters.")
 
         banner(2, "READ WITH MMAP: TOUCH ONLY THE BYTES YOU USE")
@@ -100,10 +121,8 @@ def main():
                 print(f"  loaded 'embed' only; slice touched:"
                       f" {accessed[-1][1]} bytes; max fp16 round-trip"
                       f" err vs Python floats: {err:.4f}")
-                print("  'head' bytes were never touched -- mmap pages them")
-                print("  in on demand. Loading every tensor into RAM upfront")
-                print("  (the naive way) reads gigabytes you may never use;")
-                print("  mmap + offsets is how big engines start fast.")
+                print("  'head' has not been read: mapped is not loaded. The OS")
+                print("  fetches a page from disk the first time it is touched.")
                 head_back = load("head")
 
         banner(3, "RUN ONE STEP WITH THE LOADED WEIGHTS")
@@ -121,20 +140,21 @@ def main():
         print(f"    argmax = {VOCAB[best]!r}  -- from bytes in a file you")
         print("    wrote yourself, through the same multiply as Lessons 01-02.")
 
-        banner(4, "THE FORMAT IS THE CONTRACT")
-        print("  header says, per tensor: dtype (F16 here), shape, byte")
-        print("  offsets. Nothing in the data section is executable -- no")
-        print("  pickled code, unlike old .bin/.pt pickle formats where")
-        print("  loading an untrusted file could run arbitrary code.")
-        print("  That safety, plus mmap-friendly layout, is why safetensors")
-        print("  became the default for open-weight releases; GGUF (the")
-        print("  llama.cpp format) makes the same bet differently:")
-        print("  self-describing metadata + quantized blocks, one file,")
-        print("  tuned for running on consumer hardware (Lesson 05).")
-        print("  Sanity check: file size = sum over tensors of")
-        print("  (elements x dtype bytes) + a header measured in KB.")
-        print(f"  here: {6 * D + D * 6} parameters x 2 bytes = {data_bytes}"
-              " data bytes -- Lesson 01's arithmetic, at file scale.")
+        banner(4, "THE OLD FORMAT: A FILE THAT RUNS CODE WHEN OPENED")
+        evil = pickle.dumps(Booby())
+        print(f"  a pickle 'checkpoint' of {len(evil)} bytes; loading it now")
+        pickle.loads(evil)
+        print("  we never called anything in it. pickle.loads did.")
+
+        banner(5, "A HOSTILE HEADER, REFUSED")
+        # Offsets in a header are input from a stranger: check them.
+        for label, info in (
+                ("honest", {"shape": [6, 4], "data_offsets": [0, 48]}),
+                ("runs past the file", {"shape": [6, 4],
+                                        "data_offsets": [80, 128]}),
+                ("size does not match", {"shape": [6, 400],
+                                         "data_offsets": [0, 48]})):
+            print(f"  {label:<20} -> {check(info, data_bytes)}")
 
 
 if __name__ == "__main__":
