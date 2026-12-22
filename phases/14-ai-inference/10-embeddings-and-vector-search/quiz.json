@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "Why is cosine similarity computed on normalized embeddings?",
+    "question": "Two vectors are [3, 4] and [6, 8]. What is their cosine similarity?",
     "options": [
-      "To make vectors smaller to store",
-      "Cosine measures direction (angle), not magnitude: normalizing to unit length makes the score a plain dot product and stops long documents from winning merely by having larger magnitude",
-      "Normalization encrypts the vectors",
-      "Cosine is undefined for unnormalized vectors"
+      "0",
+      "0.5",
+      "1",
+      "2"
     ],
-    "correct": 1,
-    "explanation": "cos(a,b) = (a.b)/(|a||b|): with unit vectors the denominator is 1 and search is one dot product per candidate. Toy check: cos('cache','caching') = 0.50 vs cos('cache','queue') = -0.24, a direction statement independent of either word's length."
+    "correct": 2,
+    "explanation": "They point in exactly the same direction; one is just longer. 50 / (5 x 10) = 1. Cosine ignores length."
   },
   {
     "stage": "check",
-    "question": "What does an IVF index do differently from brute-force search?",
+    "question": "The toy embedder puts 'car' close to 'cart' and far from 'automobile'. Why?",
     "options": [
-      "It stores vectors compressed with a codec",
-      "It clusters vectors offline (k-means centroids), then at query time probes only the nearest cluster(s) and scans just their members -- trading a little recall for scanning far fewer candidates",
-      "It sorts documents alphabetically",
-      "It asks the embedding model to rank results"
+      "It compares spelling and was never trained on how words are used",
+      "'automobile' is too long to embed",
+      "Its vectors are not scaled to length 1, so the longer word always gets a lower score",
+      "It uses too many dimensions"
     ],
-    "correct": 1,
-    "explanation": "Toy measurement: 2 clusters, probe 1, scan 5 of 8 documents, exact top-1 still found. At 1e6 docs x 768 dims brute force costs 0.8G multiply-adds per query; IVF scans a small fraction. nprobe is the recall/cost dial, measured against brute force as ground truth."
+    "correct": 0,
+    "explanation": "It is built from three-letter pieces. A trained model learns from context, and there 'automobile' is among the nearest neighbours of 'car'."
   },
   {
     "stage": "post",
-    "question": "Your ANN search with a tenant filter suddenly returns 2 results instead of the requested top-10. Most likely cause?",
+    "question": "Your index returns results quickly and without errors. How do you find out whether they are the right ones?",
     "options": [
-      "The embedding model is too small",
-      "Post-filtering starvation: the index returned its approximate top-10 overall, the tenant filter then deleted 8 of them. Fix by over-fetching candidates, pre-filtering, or using filtered index modes -- and measure recall with filters on",
-      "Cosine similarity overflowed",
-      "The vectors were normalized twice"
+      "Check the logs for warnings",
+      "Look at the cosine scores",
+      "Compare with a search over all vectors, on your own data",
+      "Trust the published benchmark for that index type and size"
     ],
-    "correct": 1,
-    "explanation": "ANN search returns approximate neighbors from the whole corpus; applying a rare metadata filter afterwards can empty the page. This is the classic correctness trap of composed ANN + filters: design the composition (over-fetch, filtered HNSW, partition by tenant) and test the starved case explicitly."
+    "correct": 2,
+    "explanation": "An approximate index never reports a miss. Measure recall against the exact answer. In the lesson, the same index dropped from 70% to 19% on differently shaped data."
   },
   {
     "stage": "post",
-    "question": "The toy embedder (hashed trigrams) ranks 'indexing' near 'find rows fast without scanning' largely through shared spellings (ind/nde/dex). What does a trained embedding model add, and what stays identical?",
+    "question": "A customer who owns 2% of the documents often gets no search results. What is the likely bug?",
     "options": [
-      "Nothing changes; spelling is all embeddings capture",
-      "Trained vectors place synonyms and related concepts near each other from context during training, beyond shared spelling. Identical: the geometry (cosine on normalized vectors), the index arithmetic, and the need to measure recall against brute force",
-      "Trained models remove the need for an index",
-      "Trained embeddings are not vectors"
+      "The embedding model does not know the special words that this customer uses in their documents",
+      "The search runs first, and other customers' documents are removed afterwards",
+      "Their documents are too short",
+      "The index is too small"
     ],
     "correct": 1,
-    "explanation": "The toy borrows semantics from morphology (cache/caching at 0.50). Production embedding models learn token vectors from context so 'car' and 'automobile' neighbor each other. The serving stack above them (normalization, IVF/HNSW, recall measurement) is exactly the toy's, unchanged."
+    "explanation": "The ten best matches overall mostly belong to others and are then filtered away: 51 of 60 searches came back empty in the lesson. Filter first, inside the index."
+  },
+  {
+    "stage": "post",
+    "question": "A RAG assistant gives a wrong answer about your refund policy. What do you check first?",
+    "options": [
+      "Whether a larger and more expensive model would answer this question better",
+      "The temperature",
+      "The length of the answer",
+      "Whether the right passage was found and pasted into the prompt"
+    ],
+    "correct": 3,
+    "explanation": "If the passage was never in the prompt, no model could have answered correctly. Fix the search before you touch the model."
   }
 ]

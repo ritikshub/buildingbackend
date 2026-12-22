@@ -1,226 +1,292 @@
 # Embeddings and Vector Search
 
-> Turn text into a vector once, then search by direction instead of by keyword. Indexing is the price of asking at scale.
+> Give every piece of text a position in space, so that "find similar" becomes "find nearby".
 
 ## The Problem
 
-Keyword search has a brittle contract: the query must contain the same
-words as the document. Search for `caching` and miss every document
-that says `cache`; search for `car` and miss `automobile`. Databases
-solved exact-match retrieval long ago (your Phase 4 B-tree), but AI
-features need retrieval by *meaning*: related and similarly worded text
-should be neighbors even when the words differ.
+A customer types "I want my money back". Your help page is titled "Refund policy". A
+keyword search finds nothing, because the two share no words.
 
-The machinery that provides it is an **embedding**: a model converts
-each document (and each query) into a list of numbers, a vector, and
-search becomes geometry. Similar meanings land in similar directions,
-so "nearest" vectors are the relevant results. This lesson builds the
-whole pipeline by hand at toy scale: hashed trigram embeddings, cosine
-similarity, brute-force search, then an IVF index that searches a
-cluster instead of everything, with recall and scanned counts measured
-against the exact answer. Real embedding models learn their vectors
-during training (Chapter 1's loop, at scale); the geometry and index
-arithmetic here are the production arithmetic.
+You need search that works on meaning. The trick is to turn text into a list of numbers
+such that similar meanings get similar numbers. That list is an **embedding**. It sounds
+far-fetched, so look at a real one. A language model keeps one vector of 576 numbers for
+each token it knows (Lesson 02). We picked a few tokens and asked which others are
+closest:
+
+```console
+' Tuesday' -> ' Wednesday' 0.94, ' Thursday' 0.92, ' Monday' 0.92, ' Friday' 0.85, ' Saturday' 0.84, ' Sunday' 0.80   (49,152 vectors scanned in 620 ms)
+' seven' -> ' eight' 0.89, ' six' 0.89, ' nine' 0.88, ' five' 0.84, ' four' 0.79, ' twelve' 0.75   (49,152 vectors scanned in 629 ms)
+' king' -> ' King' 0.84, 'King' 0.73, ' kings' 0.72, ' queen' 0.62, ' Queen' 0.62, ' emperor' 0.60   (49,152 vectors scanned in 1459 ms)
+' python' -> ' Python' 0.84, 'python' 0.81, 'Python' 0.79, ' Django' 0.67, ' dataframe' 0.65, ' java' 0.65   (49,152 vectors scanned in 856 ms)
+' car' -> ' Car' 0.67, ' cars' 0.65, 'Car' 0.59, ' vehicle' 0.55, 'car' 0.55, ' automobile' 0.49   (49,152 vectors scanned in 542 ms)
+```
+
+Nobody typed in the days of the week. The model was trained to predict the next token,
+and words that appear in the same places ended up near each other. "Python" the language
+is near Django and Java, and there is not a snake in sight, which tells you what kind of
+text it read.
+
+This lesson uses that idea to build search, then deals with the two problems you meet in
+production: it is slow at scale, and filters can quietly break it.
 
 ## The Concept
 
-### Embeddings: text becomes a direction
+### Cosine: compare directions, ignore length
 
-An **embedding model** maps a piece of text to a **vector** of fixed
-dimension (32 here, 384 to 1536 in production). If you have met word
-embeddings in Lesson 02, the shape is familiar: a lookup per token,
-averaged or pooled into one vector per text. What matters for search is
-not any single coordinate; it is the direction the whole vector points.
-Texts with similar meaning (and, in our toy, similar spelling) point
-similar ways.
+How close are two lists of numbers? Multiply them position by position and add (the dot
+product from Lesson 02), then divide by both lengths. That is **cosine similarity**. 1
+means the same direction, 0 means unrelated, and below 0 means they point away from each
+other:
 
-Our toy embedder needs no training: each character trigram (`#ca`,
-`cac`, `ach`…) gets a seeded random unit vector, and a text's embedding
-is the normalized mean of its trigrams' vectors, the fastText sub-word
-trick. Relatives share trigrams, so they land close:
-
-```text
-  cos('cache', 'caching') share trigrams: 0.50
-  cos('cache', 'queue')   unrelated words: -0.24
+```console
+== 1 · COSINE BY HAND: DIRECTION, NOT LENGTH ==
+  [3, 4] . [6, 8] =  50   lengths 5 and 10   cosine = 50 / 50 = 1.0
+  [3, 4] . [4, -3] =   0   lengths 5 and 5   cosine = 0 / 25 = 0.0
+  [6, 8] is twice as long as [3, 4] and still scores 1.0.
 ```
 
-A trained embedding model goes far beyond spelling: it learns from
-context during training (Chapter 1's practice loop) until synonyms and
-related concepts are neighbors too. The toy's honesty boundary is
-exactly there: mechanics learned, semantics borrowed from spelling.
+Ignoring length is useful because a long document should not win just for being long. In
+practice every vector is scaled to length 1 when it is stored. Then the division is
+already done, and comparing two vectors is a single dot product.
 
-### Cosine similarity: the angle, not the length
+### Spelling is not meaning
 
-**Cosine similarity** measures the angle between two vectors:
-`cos(a, b) = (a · b) / (|a| × |b|)`, the dot product of Lesson 02
-divided by both lengths. Identical direction scores 1.0, perpendicular
-scores 0.0, opposite scores −1.0. Embeddings are normalized to unit
-length before indexing, so the division is pre-paid and search is one
-dot product per candidate.
+Our toy embedder needs no training. It breaks words into three-letter pieces and gives
+each piece a fixed random direction, so words that share letters end up close. That
+handles endings well:
 
-Normalization buys an important property for free: a long document
-does not beat a short one merely by having more magnitude. Keyword
-systems needed TF-IDF style corrections for length; geometry here
-starts length-blind, and relevance ranking inherits that.
-
-### Brute force: exact, simple, suddenly unaffordable
-
-With vectors stored, the exact search is almost disappointingly
-simple: score the query against every document, sort, take top-k. The
-toy run does exactly this and finds sensible neighbors for both
-queries. The cost, though, is linear in corpus size times dimension:
-
-```text
-  cost per query: 8 documents x 32 dims = 256 multiply-adds
-  1,000,000 docs x 768 dims = 0.8G multiply-adds per query
-  10,000,000 docs x 768 dims = 7.7G multiply-adds per query
+```console
+== 3 · WHERE SPELLING RUNS OUT ==
+  cos('cache', 'caching') = 0.50
+  cos('car', 'cart') = 0.52
+  cos('car', 'automobile') = -0.23
+  cos('refund', 'money back') = 0.22
+  'cart' beats 'automobile' because these vectors only know
+  letters. A trained model puts 'car' next to 'automobile'.
 ```
 
-At a million documents a single query is a billion-scale arithmetic
-problem before networking, and you want hundreds of queries per second.
-Exactness is the luxury that scale removes.
+"cache" finds "caching". But "car" is close to "cart" and far from "automobile", which
+is wrong in the way that matters. The real model's table does put ` automobile` among
+the nearest neighbours of ` car`. **Learned vectors know what words are used for. Ours
+only know how they are spelled.**
 
-### ANN indexes: pay recall to buy speed
+The toy search shows both sides:
 
-**ANN (approximate nearest neighbor)** indexes trade a little recall
-(the fraction of true top-k results actually found) for a lot of speed,
-the same bargain your Phase 4 indexes strike in exact form. Two
-families dominate production:
+```console
+== 2 · BRUTE FORCE SEARCH: EVERY DOCUMENT, EVERY QUERY ==
+  query: 'caches and caching'
+     0.383  caching   caching tokens in a language model avoids recomputing keys and values
+     0.230  queue     a message queue buffers jobs between producers and workers
+     0.119  tokens    tokenizers split text into tokens and models predict the next token
+  query: 'indexed rows'
+     0.325  gateway   an inference gateway rate limits requests per user and meters every token
+     0.298  cache     a cache stores repeated query results so the database is asked less often
+     0.257  index     a database index is a b-tree that finds rows without scanning the table
+```
 
-- **IVF (inverted file)**, built in this lesson: cluster the vectors
-  (k-means), probe only the nearest cluster(s) at query time. The
-  knobs are cluster count and `nprobe` (how many clusters to scan):
-  more probing, more recall, more cost. The toy probes 1 of 2 clusters,
-  scans 5 of 8 documents, and still finds the exact top-1. That ratio
-  is the whole idea; at a million documents the scanned fraction is
-  orders smaller.
-- **HNSW (hierarchical navigable small world)**: build a layered graph
-  where each vector links to near neighbors, and search walks the graph
-  downhill toward the query. Higher recall per scanned candidate,
-  more memory. One sentence is all a backend consumer needs: graphs
-  for recall-critical serving, IVF/PQ for memory-tight bulk search,
-  brute force only when the corpus is small or diagnostics demand exact.
+"caches and caching" finds the right page. "indexed rows" ranks the page about indexes
+*third*, behind a gateway and a cache. No setting repairs that; it needs better vectors.
 
-Two production details ride along. **Quantized vectors** (product
-quantization and scalar int8, Chapter 5's trick applied to embeddings)
-shrink the index several-fold at small recall cost. **Metadata
-filters** (tenant, date, permissions) must compose with the index,
-ideally by pre-filtering or by scanning enough candidates that filtered
-results still fill top-k, a classic correctness trap when filters are
-applied after ANN search.
+A second problem comes with every embedder. Vector search always returns something, even
+for a question your documents do not cover. So collect some questions that should find
+nothing, look at their scores, and pick a minimum below which you answer "no results".
+
+### Searching everything is fine, until it is not
+
+The simplest search compares the query with every document. It is exact and needs no
+index. How far does it go?
+
+```text
+100,000 documents x 768 numbers = 77 million multiplications     a few milliseconds
+1,000,000 documents             = 768 million, 3 GB to read      tens of milliseconds
+100,000,000 documents           = 77 billion, 307 GB to read     you need an index
+```
+
+Many projects have under 100,000 documents and need no vector database at all. Even in
+plain Python, comparing one query with all 49,152 tokens above took about half a second.
+Start here, and keep it around, because it is how you find out whether an index is any
+good.
+
+### An index: look only where the answer probably is
+
+**IVF** works like a library. Sort the vectors into groups ahead of time (we use
+k-means: pick centres, assign each vector to the nearest, move the centres, repeat). For
+a query, find the nearest groups and search only inside them.
+
+The risk is that the right answer sits just over the border in a group you skipped. So
+you measure **recall**: of the true top 10, how many did you find? Here is the trade on
+4,000 vectors:
+
+```console
+== 4 · IVF: LOOK IN THE RIGHT CLUSTERS, MEASURE WHAT YOU MISS ==
+  4,000 vectors, 40 clusters, 60 queries, top 10 wanted
+   clusters probed  vectors compared  share  recall@10
+                 1               145     4%      69.8%
+                 2               246     6%      85.8%
+                 4               447    11%      91.8%
+                 8               824    21%      97.5%
+                40             4,040   101%     100.0%
+```
 
 ```svg
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" width="100%" style="max-width:720px" role="img" aria-label="Embedding and vector search pipeline. Documents enter an embedding model and become normalized vectors. The vectors are stored in an IVF index as clusters with member lists. A query is embedded the same way, the nearest cluster is probed, and cosine similarity ranks the scanned candidates to return the top k.">
-  <defs>
-    <marker id="p14j-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="currentColor"/></marker>
-  </defs>
-  <text x="380" y="26" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="14" font-weight="700" fill="currentColor">Embed once, index by cluster, search by direction</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 290" width="100%" style="max-width:720px" role="img" aria-label="Recall against share of vectors compared. 4 percent of the work finds 69.8 percent, 6 percent of the work finds 85.8 percent, 11 percent of the work finds 91.8 percent, 21 percent of the work finds 97.5 percent, 101 percent of the work finds 100.0 percent.">
   <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" fill="currentColor">
-    <rect x="20" y="60" width="170" height="56" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="105" y="84" text-anchor="middle">documents</text>
-    <text x="105" y="103" text-anchor="middle" fill-opacity="0.7">your corpus</text>
-    <rect x="250" y="60" width="210" height="56" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/>
-    <text x="355" y="84" text-anchor="middle">embedding model</text>
-    <text x="355" y="103" text-anchor="middle" fill-opacity="0.7">text to one vector</text>
-    <rect x="520" y="60" width="220" height="56" rx="8" fill="#0fa07f" fill-opacity="0.12" stroke="#0fa07f" stroke-width="1.7"/>
-    <text x="630" y="84" text-anchor="middle">vectors, normalized</text>
-    <text x="630" y="103" text-anchor="middle" fill-opacity="0.7">length-free directions</text>
-    <line x1="194" y1="88" x2="240" y2="88" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14j-ar)"/>
-    <line x1="464" y1="88" x2="510" y2="88" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14j-ar)"/>
-    <rect x="140" y="170" width="240" height="56" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/>
-    <text x="260" y="194" text-anchor="middle">IVF index</text>
-    <text x="260" y="213" text-anchor="middle" fill-opacity="0.7">clusters + member lists</text>
-    <rect x="460" y="170" width="260" height="56" rx="8" fill="#0fa07f" fill-opacity="0.12" stroke="#0fa07f" stroke-width="1.7"/>
-    <text x="590" y="194" text-anchor="middle">probe, then rank by cosine</text>
-    <text x="590" y="213" text-anchor="middle" fill-opacity="0.7">top-k of the scanned few</text>
-    <path d="M630,116 L630,140 L260,140 L260,166" fill="none" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14j-ar)"/>
-    <line x1="384" y1="198" x2="450" y2="198" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14j-ar)"/>
-    <text x="380" y="272" text-anchor="middle" fill-opacity="0.7">brute force scans all; IVF scans one cluster (recall measured)</text>
+    <text x="380" y="22" text-anchor="middle" font-size="14" font-weight="700">The first few groups do most of the work</text>
+    <path d="M90 230 L710 230" stroke="currentColor" stroke-opacity="0.2"/><text x="80" y="234" text-anchor="end">60%</text>
+    <path d="M90 140 L710 140" stroke="currentColor" stroke-opacity="0.2"/><text x="80" y="144" text-anchor="end">80%</text>
+    <path d="M90 50 L710 50" stroke="currentColor" stroke-opacity="0.2"/><text x="80" y="54" text-anchor="end">100%</text>
+    <path d="M114 186 L126 114 L156 87 L216 61 L696 50" fill="none" stroke="#c94a12" stroke-width="2.4"/>
+    <circle cx="114" cy="186" r="5" fill="#c94a12"/><text x="124" y="206" text-anchor="start">1 group</text>
+    <circle cx="126" cy="114" r="5" fill="#c94a12"/><text x="136" y="134" text-anchor="start">2</text>
+    <circle cx="156" cy="87" r="5" fill="#c94a12"/><text x="166" y="107" text-anchor="start">4</text>
+    <circle cx="216" cy="61" r="5" fill="#c94a12"/><text x="226" y="81" text-anchor="start">8 groups: 97.5%</text>
+    <circle cx="696" cy="50" r="5" fill="#c94a12"/><text x="692" y="70" text-anchor="end">all 40</text>
+    <text x="400" y="270" text-anchor="middle">share of all vectors compared (0 to 101%)</text>
   </g>
 </svg>
 ```
 
-## Build It
+One group gives 70% of the right answers for 4% of the work. Eight groups give 97.5% for
+a fifth. The last 2.5% cost about four times as much as all the rest, and searching
+every group costs *more* than having no index.
 
-[`code/embeddings_search.py`](code/embeddings_search.py) hashes
-trigrams with a stable FNV-1a seed (never Python's salted `hash()`),
-normalizes embeddings, runs exact search, then builds a 2-cluster IVF
-index with hand-rolled k-means and measures recall against brute
-force. The core is twelve lines:
+**This is approximate search, and it does not tell you when it misses.** There is no
+error, just a slightly worse answer. The other popular index, **HNSW**, links each
+vector to its neighbours and walks from one to the next. It usually finds more for the
+same work and uses more memory. It makes the same kind of trade, and needs the same
+test.
 
-```python
-def embed(text: str):
-    grams = []
-    for word in WORD_RE.findall(text.lower()):
-        padded = f"#{word}#"
-        grams.extend(padded[i:i + 3] for i in range(len(padded) - 2))
-    acc = [0.0] * DIM
-    for g in grams:
-        v = gram_vector(g)
-        for i in range(DIM):
-            acc[i] += v[i]
-    norm = math.sqrt(sum(x * x for x in acc)) or 1.0
-    return [x / norm for x in acc]
+### The filter trap
+
+Now one customer may only see their own documents. The easy way is to search first and
+then drop what they may not see:
+
+```console
+== 5 · THE FILTER TRAP: 10 WANTED, HOW MANY SURVIVE? ==
+  this tenant owns 80 of 4,000 vectors
+  search top  10, then filter ->  0.1 results on average, 51/60 queries got nothing
+  search top 100, then filter ->  2.1 results on average, 6/60 queries got nothing
+  search top 500, then filter ->  9.0 results on average, 0/60 queries got nothing
+  filter first, then search     -> 10.0 results, every query
 ```
 
-Run it:
+This customer owns 80 documents and 51 of 60 searches came back **empty**. The search
+did its job: it found the ten best matches in the whole database. They belonged to other
+people.
+
+It passes every test you write with a single customer, and it gets worse as you grow,
+because each customer becomes a smaller share of the total. Fetching more and hoping is
+not a fix either; even the top 100 left 6 searches with nothing. Filter **first**,
+inside the index. Most vector databases support it, and it is the first thing to check
+when you choose one.
+
+It is also the safe order. A filter applied afterwards is one forgotten line away from
+showing one customer another's documents.
+
+### RAG: search, then paste
+
+A language model knows nothing about your refund policy. **Retrieval-augmented
+generation** is a grand name for a simple step: search your documents, paste the best
+matches into the prompt, and ask the model to answer from them.
+
+```console
+== 6 · RAG IS SEARCH PLUS STRING FORMATTING ==
+  Answer using only the sources below. Cite them by name.
+  [caching] caching tokens in a language model avoids recomputing keys and values
+  [indexing] indexing documents offline builds inverted lists for fast retrieval later
+  Question: why does caching avoid recomputing keys?
+  (21 of 30 words of context used, 2 sources)
+```
+
+That is the entire mechanism. Most of the quality comes from details around it:
+
+- **Chunking.** Embed whole manuals and each vector is an average of fifty topics, close
+  to nothing. Embed single sentences and the context is lost. A few paragraphs at a time,
+  split at headings, is a sensible start.
+- **Budget.** Every pasted word is paid for and takes room in the context. Three good
+  passages beat twenty average ones.
+- **Sources.** Name each passage and ask for citations, so a person can check the
+  answer.
+- **When it is wrong, look at the search first.** If the right passage was never pasted
+  in, no model could have answered.
+
+## Build It
+
+[`code/embeddings_search.py`](code/embeddings_search.py) builds everything above in
+about two seconds. The index is two small steps. Group the vectors:
+
+```python
+for i, v in enumerate(vectors):
+    sims = [cosine(v, c) for c in centres]
+    groups[sims.index(max(sims))].append(i)
+```
+
+Then search only the nearest groups:
+
+```python
+order = sorted(range(lists), key=lambda c: -cosine(q, centres[c]))
+ids = [i for c in order[:nprobe] for i in groups[c]]
+best = sorted(ids, key=lambda i: -cosine(q, vectors[i]))[:10]
+```
 
 ```bash
 python3 phases/14-ai-inference/10-embeddings-and-vector-search/code/embeddings_search.py
 ```
 
-```console
-  cos('cache', 'caching') share trigrams: 0.50
-  cos('cache', 'queue')   unrelated words: -0.24
+**Change one thing.** In `ivf_section`, raise the noise from `0.16` to `0.5` so the
+topics blur together. Recall with one group falls from 70% to 19%. The same index with
+the same settings, on different data. That is why someone else's benchmark cannot tell
+you your recall.
 
-  query: 'find rows fast without scanning'
-    0.577  index
-    0.345  indexing
-    0.226  tokens
+To explore a real embedding table:
 
-  clusters: {0: ['cache', 'index', 'tokens', 'gateway', 'indexing'], 1: ['queue', 'caching', 'deploy']}
-  IVF probes cluster 0, scans 5 docs, top-1: indexing (score 0.35)
-  exact top-1 FOUND in the probed cluster
+```bash
+python3 phases/14-ai-inference/08-model-formats-and-running-locally/code/real_model.py near " doctor" " July"
 ```
-
-Notice the second query ranks `index` and `indexing` first despite
-sharing almost no words with the query: trigram overlap (`ind`, `nde`,
-`dex`) carries the morphology. Production embedding models add learned
-semantics on top of exactly this geometry. Also notice the cluster
-imperfection: `caching` lands outside the cluster its morphological
-cousin `cache` sits in, a reminder that a single probe can miss. That
-is recall, made visible at toy scale.
 
 ## Use It
 
-| Toy (this lesson) | Production equivalent |
+| In the toy | In production |
 |---|---|
-| Hashed trigram vectors, dim 32 | Trained embedding models (API or open-weight), dim 384–3072; you embed once at ingest and once per query |
-| Cosine over normalized vectors | `cosine` distance in pgvector, FAISS `IndexFlatIP`, every vector DB; normalization is usually the store's job |
-| Brute-force scan, exact top-k | `IndexFlat` for small corpora and as the recall oracle (your ground truth when tuning ANN) |
-| 2-means IVF, nprobe=1 | FAISS `IndexIVFFlat`, pgvector `ivfflat` (lists/probes), quantized variants (`IndexIVFPQ`, int8 scalars from Chapter 5) |
-| (named) HNSW graph | pgvector/Milvus/Qdrant `hnsw`: higher recall per candidate, more RAM |
-| Clusters from 8 toy docs | Index built offline over the corpus, refreshed incrementally; metadata filters (tenant, ACL) composed carefully or results starve |
+| Letter pieces | A trained embedding model, giving 384 to 3,072 numbers per text |
+| A Python list | `pgvector`, if you already run Postgres. Start there |
+| 40 groups, `nprobe` | `ivfflat` with `lists` and `probes`, or `hnsw` with `ef_search` |
+| Sort by cosine | Often combined with keyword search, because names, codes and error numbers need an exact match |
 
-The backend shape to recognize: embeddings are a **batch job at ingest**
-(Chapter 7's messaging patterns move the documents), a **cheap model
-call at query time** (Lesson 06's gateway meters it), and an **index
-whose recall/latency curve you tune like any Phase 4 index**, except
-the answer is approximate by design and recall is measured on held-out
-queries, never assumed.
+With pgvector, the filter and the search are one query:
+
+```sql
+SELECT id, title
+FROM documents
+WHERE tenant_id = 42
+ORDER BY embedding <=> '[0.12, -0.03, ...]'
+LIMIT 10;
+```
+
+Read the plan before you trust it. An approximate index can apply the `WHERE` *after*
+the index scan, which is the same trap in SQL clothing. pgvector 0.8 added iterative
+scans for this; partitioning by tenant avoids it.
+
+One rule with no exceptions: **vectors from different models cannot be compared.**
+Changing the embedding model means embedding every document again. Store the model's
+name next to each vector.
 
 ## Ship It
 
-The artifact is a vector-search checklist:
-[`outputs/checklist-vector-search.md`](../outputs/checklist-vector-search.md),
-covering embedding choice, normalization, the brute-force cost line,
-IVF/HNSW knobs with recall measurement, and the metadata-filter trap,
-each tied to a number this lesson printed.
+[`outputs/checklist-vector-search.md`](../outputs/checklist-vector-search.md) covers
+choosing a size, measuring recall, testing filters, and when you do not need a vector
+database.
 
 ## Key takeaways
 
-- **An embedding is a direction**: text mapped to a normalized vector so similarity becomes an angle (cosine), independent of document length.
-- **Brute force is exact and linear**: corpus × dim multiply-adds per query (0.8G at a million 768-dim docs), which is why ANN indexes exist.
-- **IVF clusters, then probes**: scan only nearby clusters; `nprobe` trades recall against cost, measurable against brute force as ground truth (`recall@k`).
-- **HNSW trades memory for recall per candidate**; both families are the Phase 4 index bargain in approximate form. Quantized vectors shrink either index (Chapter 5 applied to embeddings).
-- **Filters can starve ANN results**: metadata/ACL filtering composed naively after search returns fewer than k hits. Design the composition, then measure recall with filters on.
+- **An embedding is a position, and nearby means similar.** In a real model, Tuesday's
+  nearest neighbours are the other days of the week.
+- **Learned vectors capture use, not spelling.** That is what gets from "money back" to
+  "refund".
+- **Search always returns something.** Set a minimum score, using questions that should
+  find nothing.
+- **You may not need an index.** Under about 100,000 documents, compare them all.
+- **An index trades recall for speed, silently.** Measure it against an exact search on
+  your own data.
+- **Filter before searching.** The other way round, 51 of 60 searches came back empty.
+- **RAG is search plus pasting.** When the answer is wrong, check the search first.
