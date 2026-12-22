@@ -17,6 +17,7 @@ Run:
 from __future__ import annotations
 
 import random
+from collections import Counter
 
 SEED = 42
 K_BLOCK = 4        # tokens the draft proposes per round
@@ -71,6 +72,14 @@ def adjusted(p, q):
     return [x / total for x in rem]
 
 
+def one_token(p, q, rng):
+    """Draft one token from q, then accept or replace it using p."""
+    x = sample_from(q, rng)
+    if rng.random() < min(1.0, p[x] / q[x]):
+        return x, True
+    return sample_from(adjusted(p, q), rng), False
+
+
 def banner(n, title):
     print(f"\n== {n} · {title} ==")
 
@@ -101,12 +110,27 @@ def main():
     adj = adjusted(p, q)
     print(f"  on rejection, replacement is drawn from"
           f" max(0,p-q) normalized = {[round(x, 2) for x in adj]}")
-    print("  tokens the draft UNDERrates survive often; tokens it")
-    print("  OVERrates get corrected. Net effect: output is distributed")
-    print("  exactly as the target alone would sample -- provably,")
-    print("  not approximately. The draft buys speed, never a say.")
+    print("  'predicts' by hand: drafted 0.50 x accepted 0.60 = 0.30 = p")
+    print("  'reads' by hand:    0.20 x 1.00 + rejected 0.30 x 1.00 = 0.50 = p")
 
-    banner(2, "NAIVE: ONE TARGET PASS PER TOKEN")
+    banner(2, "DO NOT TAKE IT ON TRUST: 200,000 DRAWS")
+    rng = random.Random(SEED)
+    trials = 200_000
+    fair, sloppy, accepted = Counter(), Counter(), 0
+    for _ in range(trials):
+        x, ok = one_token(p, q, rng)
+        fair[x] += 1
+        accepted += ok
+        sloppy[sample_from(q, rng)] += 1
+    print(f"  {'token':<10} {'draft q':>8} {'target p':>9}"
+          f" {'with the rule':>14} {'trusting the draft':>19}")
+    for i, name in enumerate(names):
+        print(f"  {name:<10} {q[i]:>8.3f} {p[i]:>9.3f}"
+              f" {fair[i] / trials:>14.3f} {sloppy[i] / trials:>19.3f}")
+    print(f"  accepted {accepted / trials:.1%}; theory says"
+          f" sum of min(p, q) = {sum(map(min, p, q)):.1%}")
+
+    banner(3, "NAIVE: ONE TARGET PASS PER TOKEN")
     rng = random.Random(SEED)
     seq = [start]
     target_calls = 0
@@ -116,13 +140,14 @@ def main():
     print(f"  tokens generated: {len(seq) - 1}; target passes: {target_calls}")
     print(f"  text: {' '.join(vocab[i] for i in seq)}")
 
-    banner(3, "SPECULATIVE: DRAFT BLOCKS, ONE TARGET PASS PER BLOCK")
+    banner(4, "SPECULATIVE: DRAFT BLOCKS, ONE TARGET PASS PER BLOCK")
     rng = random.Random(SEED)
     seq = [start]
     target_passes = 0
     draft_calls = 0
     drafted_total = 0
     accepted_total = 0
+    examined_total = 0
     block_no = 0
     while len(seq) - 1 < N_TOKENS:
         block_no += 1
@@ -144,6 +169,7 @@ def main():
         appended = []
         rejected = False
         for i, x in enumerate(proposals):
+            examined_total += 1
             prev = seq[-1] if i == 0 else proposals[i - 1]
             p = target[prev]
             qx = q_dists[i][x]
@@ -162,20 +188,36 @@ def main():
                 appended.append(sample_from(target[proposals[-1]], rng))
         seq.extend(appended)
         print(f"  block {block_no}: draft"
-              f" {[vocab[i] for i in proposals]} -> kept {len(appended)}"
-              f" ({'all + bonus' if not rejected else 'reject at ' + str(len(appended) - 1)})")
+              f" {' '.join(vocab[i] for i in proposals)}"
+              f" -> {' '.join(vocab[i] for i in appended)}"
+              + (f"   (kept {len(appended) - 1}, then the target's own word)"
+                 if rejected else "   (kept all"
+                 + (" + a free token)" if len(appended) > k else ")")))
     generated = len(seq) - 1
     print(f"  text: {' '.join(vocab[i] for i in seq)}")
     print(f"  tokens generated: {generated}")
     print(f"  target passes: {target_passes} (vs {N_TOKENS} naive)"
           f"  -> speedup {N_TOKENS / target_passes:.1f}x on target passes")
-    print(f"  draft calls: {draft_calls}; draft tokens accepted:"
-          f" {accepted_total}/{drafted_total}"
-          f" ({accepted_total / drafted_total:.0%})")
-    print("  draft calls are the cheap model's price for those saved")
-    print("  passes. If acceptance is low, the draft guesses are mostly")
-    print("  discarded -- block length k is tuned to how much the draft")
-    print("  agrees with the target (accepted/total above).")
+    print(f"  accepted out of everything drafted: {accepted_total}/"
+          f"{drafted_total} ({accepted_total / drafted_total:.0%})")
+    print(f"  accepted out of those the target got to check:"
+          f" {accepted_total}/{examined_total}"
+          f" ({accepted_total / examined_total:.0%})  <- the rate section 5 uses")
+
+    banner(5, "WHEN DOES IT PAY? TOKENS PER UNIT OF TIME, PLAIN DECODING = 1.0")
+    # Expected tokens per target pass when each draft token is accepted
+    # with probability a: 1 + a + a^2 + ... + a^k  (Leviathan et al. 2023)
+    def tokens_per_pass(a, k):
+        return sum(a ** i for i in range(k + 1))
+    for cost in (0.05, 0.30):
+        print(f"  one draft token costs {cost:.0%} of a target pass")
+        print("    accept rate " + "".join(f"{'k=' + str(k):>8}"
+                                           for k in (1, 2, 4, 8, 16)))
+        for a in (0.3, 0.5, 0.74, 0.9):
+            row = [tokens_per_pass(a, k) / (1 + k * cost)
+                   for k in (1, 2, 4, 8, 16)]
+            print(f"    {a:>11.0%} " + "".join(f"{v:>8.2f}" for v in row))
+    print("  below 1.0 means speculation made it SLOWER.")
 
 
 if __name__ == "__main__":
