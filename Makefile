@@ -28,4 +28,13 @@ clean: ## Stop everything AND wipe the database volume
 site: ## Rebuild the website data (data.js) from the lesson folders
 	node site/build.js
 
-.PHONY: help up shell run test logs down clean site
+check: ## Enforce the repo contract (lints + tests, host-side, no Docker)
+	python3 scripts/check_contract.py
+	@if python3 -c "import pytest" 2>/dev/null; then \
+		python3 -m pytest tests/test_repo_contract.py -q; \
+	else \
+		echo "pytest not installed; skipping tests (CI runs them)"; \
+	fi
+	node site/build.js
+
+.PHONY: help up shell run test logs down clean site check

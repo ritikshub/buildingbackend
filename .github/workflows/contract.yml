@@ -1,0 +1,27 @@
+name: contract
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest
+      - name: whole-repo invariants + PR-scoped rules
+        run: |
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            python scripts/check_contract.py --diff "$BASE"
+          else
+            python scripts/check_contract.py
+          fi
+      - run: python -m pytest tests/test_repo_contract.py -q
+      - run: node site/build.js
