@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "What is the difference between a 429 rate-limit rejection and a wait-deadline drop at an inference gateway?",
+    "question": "A user has spent their token allowance. Which response is right?",
     "options": [
-      "Nothing; both are timeouts",
-      "429 is instant: the user's token bucket cannot cover the request now, so no queueing happens. A deadline drop means the request was admitted, queued, and shed after waiting too long for a slot -- a deliberate load-shedding policy instead of unbounded queueing",
-      "429 happens after generation; a drop happens before",
-      "A drop charges more tokens than a rejection"
+      "503 Service Unavailable",
+      "429 Too Many Requests",
+      "500 Internal Server Error",
+      "200 with an empty answer"
     ],
     "correct": 1,
-    "explanation": "In the simulation user A's fifth request is 429-refused at the door (bucket drained by earlier charges) while B and C complete. Two queued requests exceed the 20-tick deadline and are dropped with refund. Fast-fail vs shed-under-load are different policies with different counters and SLO implications."
+    "explanation": "429 tells this client to slow down. 503 says the whole system is full, which is a different problem with a different fix."
   },
   {
     "stage": "check",
-    "question": "Time-to-first-token (TTFT) decomposes into which three parts?",
+    "question": "A request waited 19 ticks in the queue, 3 in prefill, and 1 for its first token. What should you fix?",
     "options": [
-      "DNS, TLS, and HTTP round trips",
-      "Queue wait for a slot + prefill of the prompt + the first decode step",
-      "Tokenization, sampling, and streaming",
-      "Training, quantization, and caching"
+      "Give this user a larger token allowance",
+      "Shorten this request's prompt",
+      "Raise the limit on output tokens",
+      "Add capacity or reduce the queue"
     ],
-    "correct": 1,
-    "explanation": "The simulation's completed requests waited a mean of 9.9 ticks (p95 20) before admission -- queueing inside TTFT, before any model work. Prefill then processes the prompt in parallel and produces the first token. Never debug 'slow model' latency without splitting these three."
+    "correct": 3,
+    "explanation": "19 of the 23 ticks were spent before the model did anything. A shorter prompt can only improve the 3 in prefill. A larger allowance and longer answers would make the queue worse."
   },
   {
     "stage": "post",
-    "question": "Why are input and output tokens metered and priced separately?",
+    "question": "After a change, median time to first token drops from 14 to 5 ticks. What must you check before celebrating?",
     "options": [
-      "Purely for billing convenience",
-      "Because they are different work: prompt tokens are processed in parallel during prefill, while each output token is a sequential, bandwidth-bound decode step that also grows the KV cache. The toy's $3/1M-in vs $15/1M-out example reflects that structural asymmetry",
-      "Because output tokens are encrypted",
-      "Because input tokens are optional"
+      "How many requests were dropped",
+      "Whether the GPU is warmer",
+      "The price per token",
+      "Whether the prompts got longer since the change"
     ],
-    "correct": 1,
-    "explanation": "Prefill is compute-parallel and cheap per token (Lesson 03); decode streams all weights per token (Lesson 01). A blended average price hides which side drives cost -- e.g. long-output workloads vs long-prompt workloads have opposite cost shapes."
+    "correct": 0,
+    "explanation": "Dropped requests have no time to first token, so they are missing from the median. In the lesson, going down to one slot 'improved' the median while six of ten requests were dropped."
   },
   {
     "stage": "post",
-    "question": "User A sends many small requests, each cheap enough for their bucket, and still monopolizes every decode slot, starving others. What is missing?",
+    "question": "Why reserve the maximum output length when a request arrives, instead of charging afterwards?",
     "options": [
-      "A bigger KV cache",
-      "Per-user concurrency caps: buckets ration cost, but slots/KV-tokens-in-flight are a second scarce resource that needs its own per-user ration",
-      "Lower temperature",
-      "A second token bucket with a different name"
+      "It makes the model aim for a shorter and cheaper answer than it would otherwise give",
+      "It avoids having to count tokens",
+      "The real length is unknown, and nobody should run out halfway",
+      "The model needs to know the budget"
+    ],
+    "correct": 2,
+    "explanation": "You reserve the worst case at the door and refund what was not used at the end. Forget the refund, and users pay for tokens they never got."
+  },
+  {
+    "stage": "post",
+    "question": "A client closes the tab in the middle of an answer. What should happen?",
+    "options": [
+      "Finish the answer and store it, in case they open the same page again later",
+      "Stop generating and free the slot for whoever is waiting",
+      "Return a 503",
+      "Charge for the full answer"
     ],
     "correct": 1,
-    "explanation": "Admission by cost does not bound occupancy. Small requests can hold all slots (and their KV memory) indefinitely. Fairness requires rationing each scarce resource separately: tokens (bucket) and concurrency (slots), typically per user/API key/tenant."
+    "explanation": "In the lesson, passing the cancel on to the engine saved 22 wasted tokens and freed a slot in time for a request that would otherwise have been dropped."
   }
 ]

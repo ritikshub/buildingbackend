@@ -1,13 +1,12 @@
 """
-An inference gateway: admission, queueing, budgets, metrics, cost.
+An inference gateway: admission, queueing, budgets, cancellation, cost.
 
-Default run is a deterministic discrete-tick simulation: requests
-arrive, a per-user token bucket decides admission, a FIFO queue with a
-wait deadline feeds a fixed number of decode slots, generation is capped
-per request, and every outcome is metered and priced. With --serve it
-runs the same bucket logic over real HTTP (127.0.0.1:8770) and streams
-canned tokens as SSE -- the gateway shape is the lesson; a real engine
-would sit behind it (Lessons 03-05).
+Default run is a deterministic simulation. Ten requests meet a per-user
+token bucket, a queue with a deadline, two decode slots, prefill time and
+an output cap; every request ends in exactly one counter. The same
+traffic is then replayed with other settings, so you can see what each
+knob buys. With --serve the same rules run over real HTTP on
+127.0.0.1:8770 with canned tokens in place of a model.
 
 Docs: docs/en.md (Phase 14, Lesson 06). Standard library only.
 Run:
@@ -18,32 +17,37 @@ Run:
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# ---- simulation configuration (all knobs in one place) ------------------
-MAX_BATCH = 2            # decode slots (Lesson 03)
+# ---- every knob in one place --------------------------------------------
+SLOTS = 2                # sequences decoding at once (Lesson 03)
 WAIT_DEADLINE = 20       # ticks a request may queue before it is dropped
-MAX_OUT = 25             # per-request generation cap (tokens)
-BUCKET_CAP = 200         # per-user token-bucket capacity (tokens)
-BUCKET_REFILL = 15       # per-user refill, tokens per tick
+MAX_OUT = 25             # per-request output cap (tokens)
+PREFILL_PER_TICK = 40    # prompt tokens one slot can process per tick
+BUCKET_CAP = 200         # per-user bucket capacity (tokens)
+BUCKET_REFILL = 15       # per-user refill (tokens per tick)
 PRICE_IN = 3.0           # $ per 1M prompt tokens (example prices)
-PRICE_OUT = 15.0         # $ per 1M generated tokens (example prices)
+PRICE_OUT = 15.0         # $ per 1M output tokens (example prices)
 
-# (arrival_tick, user, prompt_tokens, requested_output_tokens)
+# (arrival_tick, user, prompt_tokens, answer_tokens, hangs_up_at_tick)
+# answer_tokens is how long the full answer turns out to be. The simulator
+# needs it to know when to stop; the gateway must not peek, so every
+# reservation uses MAX_OUT.
 ARRIVALS = [
-    (0, "A", 40, 12),
-    (0, "A", 50, 18),
-    (1, "B", 30, 10),
-    (2, "A", 60, 15),
-    (3, "C", 20, 8),
-    (4, "A", 80, 30),    # the hot user arrives again, big: bucket says no
-    (6, "B", 25, 30),    # will be truncated by MAX_OUT=25
-    (8, "C", 30, 12),
-    (10, "D", 100, 20),  # long prompt, late arrival: waits longest
-    (30, "B", 20, 30),   # arrives after the rush; truncated by MAX_OUT
+    (0, "A", 40, 12, None),
+    (0, "A", 50, 18, None),
+    (1, "B", 30, 10, None),
+    (2, "A", 60, 15, None),
+    (3, "C", 20, 8, None),
+    (4, "A", 80, 30, None),     # A again, and A's bucket is nearly empty
+    (6, "B", 25, 30, 28),       # B closes the tab while tokens stream
+    (8, "C", 30, 12, None),
+    (10, "D", 100, 20, None),   # long prompt, arrives in the rush
+    (30, "B", 20, 30, None),    # needs 30, the cap is 25
 ]
 
 
@@ -52,207 +56,288 @@ def banner(n, title):
 
 
 class Bucket:
-    """Per-user token bucket: capacity-bounded, refills linearly.
-    A request is admitted only if its full estimated cost
-    (prompt + requested output) fits the current balance."""
+    """Refills steadily up to a cap; a request must afford its worst
+    case (prompt + maximum output) before it may queue."""
 
     def __init__(self):
-        self.balance = float(BUCKET_CAP)
-        self.last_tick = 0
+        self.balance, self.last = float(BUCKET_CAP), 0
 
-    def refill(self, tick):
+    def refill(self, now, rate=BUCKET_REFILL):
         self.balance = min(BUCKET_CAP,
-                           self.balance + BUCKET_REFILL * (tick - self.last_tick))
-        self.last_tick = tick
+                           self.balance + rate * (now - self.last))
+        self.last = now
 
-    def charge(self, tick, amount):
-        self.refill(tick)
-        if self.balance >= amount:
-            self.balance -= amount
-            return True
-        return False
+    def charge(self, now, amount, rate=BUCKET_REFILL):
+        self.refill(now, rate)
+        if self.balance < amount:
+            return False
+        self.balance -= amount
+        return True
 
-    def refund(self, tick, amount):
-        self.refill(tick)
+    def refund(self, amount):
         self.balance = min(BUCKET_CAP, self.balance + amount)
 
 
-def simulate():
-    print("Phase 14 · Lesson 06 · Serving Inference Like a Backend")
-    print(f"slots={MAX_BATCH}  wait_deadline={WAIT_DEADLINE}t  "
-          f"max_out={MAX_OUT}  bucket/user={BUCKET_CAP}"
-          f"(+{BUCKET_REFILL}/tick)")
-    buckets = {}
-    def bucket(user):
-        return buckets.setdefault(user, Bucket())
-
-    # queue/active entries: dicts carrying the request + bookkeeping
-    pending = [(i, *a) for i, a in enumerate(ARRIVALS)]
+def simulate(slots=SLOTS, deadline=WAIT_DEADLINE, propagate_cancel=True,
+             speed=1):
+    """Replay ARRIVALS; return (finished requests, ticks, busy slot-ticks)."""
+    pending = [{"id": i, "arrival": a, "user": u, "prompt": p, "need": o,
+                "hangup": h, "out": 0, "wasted": 0, "admitted": None,
+                "first": None, "finish": None, "outcome": None,
+                "refund": 0}
+               for i, (a, u, p, o, h) in enumerate(ARRIVALS)]
+    buckets = {r["user"]: Bucket() for r in pending}
     queue, active, results = [], [], []
-    tick = 0
+    tick = busy = 0
+
+    def close(r, outcome):
+        r["finish"], r["outcome"] = tick, outcome
+        results.append(r)
+        # Refund what was reserved but never produced.
+        used = 0 if r["admitted"] is None else r["prompt"] + r["out"]
+        if outcome != "rejected":
+            r["refund"] = r["reserved"] - used
+            buckets[r["user"]].refund(r["refund"])
+        r["after"] = buckets[r["user"]].balance
+
     while pending or queue or active:
-        # 1. arrivals: pay the bucket or get a 429 immediately
-        while pending and pending[0][1] == tick:
-            rid, arr, user, plen, olen = pending.pop(0)
-            cost = plen + olen
-            entry = {"id": rid, "arrival": arr, "user": user,
-                     "prompt": plen, "requested": olen, "cost": cost,
-                     "generated": 0, "admitted": None, "finish": None}
-            if bucket(user).charge(tick, cost):
-                queue.append(entry)
+        # 1. the door: afford the worst case now, or get a 429 now
+        while pending and pending[0]["arrival"] == tick:
+            r = pending.pop(0)
+            r["reserved"] = r["prompt"] + MAX_OUT       # the worst case
+            r["had"] = buckets[r["user"]].balance
+            if buckets[r["user"]].charge(tick, r["reserved"]):
+                queue.append(r)
             else:
-                entry["outcome"] = "rejected (429 rate-limited)"
-                results.append(entry)
-        # 2. deadline expiry for anything still queued
-        still = []
-        for e in queue:
-            if tick - e["arrival"] > WAIT_DEADLINE:
-                bucket(e["user"]).refund(tick, e["cost"])
-                e["outcome"] = "dropped (wait deadline, refunded)"
-                results.append(e)
-            else:
-                still.append(e)
-        queue = still
-        # 3. admit FIFO into free slots
-        while queue and len(active) < MAX_BATCH:
-            e = queue.pop(0)
-            e["admitted"] = tick
-            active.append(e)
-        if not active:
-            if pending:
-                tick = pending[0][1]
-                continue
-            break
-        # 4. one decode token per active sequence (Lesson 03)
-        still_active = []
-        for e in active:
-            e["generated"] += 1
-            capped = e["generated"] >= MAX_OUT
-            finished = e["generated"] >= e["requested"]
-            if capped or finished:
-                e["finish"] = tick
-                e["outcome"] = ("completed (truncated: length)"
-                                if capped and e["requested"] > MAX_OUT
-                                else "completed")
-                results.append(e)
-            else:
-                still_active.append(e)
-        active = still_active
+                close(r, "rejected")
+        # 2. the queue: nobody waits past the deadline
+        for r in [r for r in queue if tick - r["arrival"] > deadline]:
+            queue.remove(r)
+            close(r, "dropped")
+        for _ in range(speed):          # a faster engine does more per tick
+            # 3. free slots go to whoever has waited longest
+            while queue and len(active) < slots:
+                r = queue.pop(0)
+                r["admitted"] = tick
+                r["prefill_left"] = math.ceil(r["prompt"] / PREFILL_PER_TICK)
+                active.append(r)
+            # 4. one engine step: prefill first, then one token per step
+            for r in list(active):
+                gone = r["hangup"] is not None and tick >= r["hangup"]
+                if gone and propagate_cancel:
+                    active.remove(r)
+                    close(r, "cancelled")
+                    continue
+                busy += 1
+                if r["prefill_left"] > 0:
+                    r["prefill_left"] -= 1
+                    continue
+                r["out"] += 1
+                r["wasted"] += gone
+                if r["first"] is None:
+                    r["first"] = tick
+                if r["out"] == min(r["need"], MAX_OUT):
+                    active.remove(r)
+                    close(r, "completed")
         tick += 1
-
-    banner(1, "OUTCOMES: EVERY REQUEST, ACCOUNTED FOR")
-    print(f"  {'req':>4} {'user':>5} {'arr':>4} {'adm':>4} {'fin':>4}"
-          f" {'in':>4} {'out':>5}  outcome")
-    for e in sorted(results, key=lambda r: (r["finish"] is None,
-                                            r["finish"] or 10**9, r["id"])):
-        adm = "-" if e["admitted"] is None else e["admitted"]
-        fin = "-" if e["finish"] is None else e["finish"]
-        print(f"  {e['id']:>4} {e['user']:>5} {e['arrival']:>4} {adm:>4}"
-              f" {fin:>4} {e['prompt']:>4} {e['generated']:>5}  {e['outcome']}")
-
-    banner(2, "METRICS AND COST (EXAMPLE PRICES, STATED)")
-    done = [e for e in results if e["outcome"].startswith("completed")]
-    waits = sorted(e["admitted"] - e["arrival"] for e in done)
-    import math
-    p95_wait = waits[math.ceil(0.95 * len(waits)) - 1] if waits else 0
-    tok_in = sum(e["prompt"] for e in done)
-    tok_out = sum(e["generated"] for e in done)
-    cost = tok_in * PRICE_IN / 1e6 + tok_out * PRICE_OUT / 1e6
-    counts = {}
-    for e in results:
-        key = e["outcome"].split(" ")[0]
-        counts[key] = counts.get(key, 0) + 1
-    print(f"  outcomes: {counts}")
-    print(f"  completed requests waited for a slot: mean"
-          f" {sum(waits) / len(waits):.1f} ticks, p95 {p95_wait} ticks"
-          "  (wait is inside time-to-first-token)")
-    print(f"  billed tokens: in={tok_in}  out={tok_out}   "
-          f"cost=${cost:.6f} at ${PRICE_IN:.0f}/1M in, ${PRICE_OUT:.0f}/1M out")
-    print(f"  engine ran {tick} ticks for {tok_out} output tokens;"
-          f" slot utilization {tok_out / max(1, tick * MAX_BATCH):.0%}")
-    banner(3, "THE SAME NUMBERS, PROMETHEUS TEXT FORMAT")
-    for key in sorted(counts):
-        print(f"  inference_requests_total{{outcome=\"{key}\"}} {counts[key]}")
-    print(f"  inference_tokens_total{{direction=\"in\"}} {tok_in}")
-    print(f"  inference_tokens_total{{direction=\"out\"}} {tok_out}")
-    print(f"  inference_cost_usd_total {cost:.6f}")
+        for b in buckets.values():
+            b.refill(tick)
+    return results, tick, busy
 
 
-# ---- optional live mode: same bucket logic over HTTP --------------------
-CANNED = ["Hello", " from", " the", " gateway", ".", " It ", "streams",
+def summary(results, ticks, busy, slots):
+    done = [r for r in results if r["outcome"] == "completed"]
+    served = [r for r in results if r["first"] is not None]
+    count = {k: sum(r["outcome"] == k for r in results)
+             for k in ("completed", "cancelled", "dropped", "rejected")}
+    ttft = sorted(r["first"] - r["arrival"] + 1 for r in served)
+    return {"count": count, "ttft": ttft, "done": done, "served": served,
+            "util": busy / (ticks * slots), "ticks": ticks,
+            "tok_in": sum(r["prompt"] for r in served),
+            "tok_out": sum(r["out"] for r in served),
+            "wasted": sum(r["wasted"] for r in results)}
+
+
+def report():
+    print("Phase 14 · Lesson 06 · Serving Inference Like a Backend")
+    print(f"slots={SLOTS}  wait deadline={WAIT_DEADLINE} ticks  output cap="
+          f"{MAX_OUT}  bucket={BUCKET_CAP}, +{BUCKET_REFILL}/tick  "
+          f"prefill={PREFILL_PER_TICK} tokens/tick")
+    results, ticks, busy = simulate()
+    s = summary(results, ticks, busy, SLOTS)
+
+    banner(1, "TEN REQUESTS, FOUR WAYS TO END")
+    print(f"  {'req':>3} {'user':>4} {'arrives':>7} {'in':>4} {'out':>4}"
+          f" {'queue':>6} {'prefill':>8} {'1st':>4} {'= TTFT':>7}  outcome")
+    for r in sorted(results, key=lambda r: r["id"]):
+        note = r["outcome"]
+        if note == "completed":
+            note += (" (finish_reason: length)" if r["need"] > MAX_OUT
+                     else " (finish_reason: stop)")
+        note += {"rejected": " (429 at the door)",
+                 "dropped": " (deadline, refunded)",
+                 "cancelled": " (client left, slot freed)"}.get(note, "")
+        if r["first"] is None:
+            cells = f"{'-':>6} {'-':>8} {'-':>4} {'-':>7}"
+        else:
+            q = r["admitted"] - r["arrival"]
+            p = r["first"] - r["admitted"]
+            cells = f"{q:>6} {p:>8} {1:>4} {q + p + 1:>7}"
+        print(f"  {r['id']:>3} {r['user']:>4} {r['arrival']:>7}"
+              f" {r['prompt']:>4} {r['out']:>4} {cells}  {note}")
+
+    banner(2, "USER A'S BUCKET, TICK BY TICK")
+    lines = []
+    for r in sorted(results, key=lambda r: r["id"]):
+        if r["user"] != "A":
+            continue
+        ok = r["outcome"] != "rejected"
+        lines.append((r["arrival"], f"request {r['id']}: has {r['had']:.0f},"
+                      f" needs {r['prompt']} + {MAX_OUT} = {r['reserved']} -> "
+                      + (f"admitted, {r['had'] - r['reserved']:.0f} left"
+                         if ok else "429")))
+        if ok:
+            lines.append((r["finish"], f"request {r['id']} {r['outcome']}:"
+                          f" {r['out']} of {MAX_OUT} used,"
+                          f" {r['refund']} given back"))
+    for tick, line in sorted(lines, key=lambda x: x[0]):
+        print(f"  tick {tick:>2}  {line}")
+
+    banner(3, "TURN ONE KNOB, REPLAY THE SAME TRAFFIC")
+    print(f"  {'setting':<28} {'done':>4} {'drop':>5} {'TTFT median':>12}"
+          f" {'worst':>6} {'slots busy':>11}")
+    for label, kw in ((f"as shipped ({SLOTS} slots)", {}),
+                      ("1 slot", {"slots": 1}),
+                      ("4 slots", {"slots": 4}),
+                      ("engine twice as fast", {"speed": 2}),
+                      ("no deadline", {"deadline": 10**9})):
+        x = summary(*simulate(**kw),
+                    kw.get("slots", SLOTS) * kw.get("speed", 1))
+        print(f"  {label:<28} {x['count']['completed']:>4}"
+              f" {x['count']['dropped']:>5}"
+              f" {x['ttft'][len(x['ttft']) // 2]:>12} {x['ttft'][-1]:>6}"
+              f" {x['util']:>11.0%}")
+
+    banner(4, "THE CLIENT WHO LEFT")
+    for label, flag in (("cancel reaches the engine", True),
+                        ("cancel is ignored", False)):
+        x = summary(*simulate(propagate_cancel=flag), SLOTS)
+        print(f"  {label:<26} tokens generated for nobody: {x['wasted']:>2}"
+              f"   completed {x['count']['completed']},"
+              f" dropped {x['count']['dropped']}")
+
+    banner(5, "THE BILL, AND THE COUNTERS BEHIND IT")
+    cost_in = s["tok_in"] * PRICE_IN / 1e6
+    cost_out = s["tok_out"] * PRICE_OUT / 1e6
+    print(f"  input:  {s['tok_in']:>4} tokens x ${PRICE_IN:.0f}/1M"
+          f"  = ${cost_in:.6f}")
+    print(f"  output: {s['tok_out']:>4} tokens x ${PRICE_OUT:.0f}/1M"
+          f" = ${cost_out:.6f}")
+    for name, n in s["count"].items():
+        print(f'  inference_requests_total{{outcome="{name}"}} {n}')
+    print(f'  inference_tokens_total{{direction="in"}} {s["tok_in"]}')
+    print(f'  inference_tokens_total{{direction="out"}} {s["tok_out"]}')
+
+
+# ---- live mode: the same rules over HTTP ---------------------------------
+CANNED = ["Hello", " from", " the", " gateway", ".", " It", " streams",
           " tokens", " as", " they", " land", "."]
-LIVE_BUCKETS: dict[str, list] = {}   # user -> [balance, last_time]
-LIVE_LOCK = threading.Lock()
-LIVE_COUNT = {"ok": 0, "limited": 0}
+TOKEN_SECONDS = 0.15          # pretend decode speed
+LIVE_REFILL = 5               # tokens per second
+LIVE_WAIT = 3.0               # seconds in the queue before a 503
+lock = threading.Lock()
+slots = threading.Semaphore(SLOTS)
+live_buckets: dict[str, Bucket] = {}
+live_count = {"completed": 0, "cancelled": 0, "dropped": 0, "rejected": 0}
 
 
-def live_charge(user, amount):
-    now = time.time()
-    with LIVE_LOCK:
-        bal, last = LIVE_BUCKETS.get(user, [float(BUCKET_CAP), now])
-        bal = min(BUCKET_CAP, bal + BUCKET_REFILL * 10 * (now - last))
-        if bal >= amount:
-            LIVE_BUCKETS[user] = [bal - amount, now]
-            LIVE_COUNT["ok"] += 1
-            return True
-        LIVE_BUCKETS[user] = [bal, now]
-        LIVE_COUNT["limited"] += 1
-        return False
+def count(outcome):
+    with lock:
+        live_count[outcome] += 1
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        user = str(body.get("user", "anon"))
-        prompt = str(body.get("prompt", ""))
-        max_tokens = min(int(body.get("max_tokens", 20)), MAX_OUT)
-        cost = len(prompt.split()) + max_tokens
-        if not live_charge(user, cost):
-            self.send_response(429)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"error":"rate_limited"}')
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
+    def refuse(self, status, outcome, retry_after):
+        count(outcome)
+        body = json.dumps({"error": outcome}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Retry-After", str(retry_after))
         self.end_headers()
-        for i, piece in enumerate(CANNED[:max_tokens]):
-            frame = f"data: {json.dumps({'token': piece, 'index': i})}\n\n"
-            self.wfile.write(frame.encode())
-            self.wfile.flush()
-        done = {"finish_reason": "stop", "index": max_tokens}
-        self.wfile.write(f"data: {json.dumps(done)}\n\n".encode())
+        self.wfile.write(body)
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(size))
+            user, prompt = str(body["user"]), str(body["prompt"])
+            limit = max(1, min(int(body.get("max_tokens", 20)), MAX_OUT))
+        except (ValueError, KeyError, TypeError):
+            self.send_error(400, "need JSON with user and prompt")
+            return
+        reserve = len(prompt.split()) + limit
+        now = time.monotonic()
+        with lock:
+            bucket = live_buckets.get(user)
+            if bucket is None:
+                bucket = live_buckets[user] = Bucket()
+                bucket.last = now
+            ok = bucket.charge(now, reserve, LIVE_REFILL)
+        if not ok:
+            short = reserve - bucket.balance
+            self.refuse(429, "rejected", math.ceil(short / LIVE_REFILL))
+            return
+        if not slots.acquire(timeout=LIVE_WAIT):
+            with lock:
+                bucket.refund(reserve)
+            self.refuse(503, "dropped", 1)
+            return
+        sent = 0
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            for piece in CANNED[:limit]:
+                time.sleep(TOKEN_SECONDS)
+                self.event({"token": piece, "index": sent})
+                sent += 1
+            reason = "length" if limit < len(CANNED) else "stop"
+            self.event({"finish_reason": reason, "output_tokens": sent})
+            count("completed")
+        except (BrokenPipeError, ConnectionResetError):
+            count("cancelled")         # the write failed: nobody is there
+        finally:
+            slots.release()
+            with lock:
+                bucket.refund(limit - sent)
+
+    def event(self, payload):
+        self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
         self.wfile.flush()
 
     def do_GET(self):
         if self.path != "/metrics":
-            self.send_response(404)
-            self.end_headers()
+            self.send_error(404)
             return
-        with LIVE_LOCK:
-            text = (f"inference_requests_total{{outcome=\"completed\"}} "
-                    f"{LIVE_COUNT['ok']}\n"
-                    f"inference_requests_total{{outcome=\"rejected\"}} "
-                    f"{LIVE_COUNT['limited']}\n")
+        with lock:
+            text = "".join(
+                f'inference_requests_total{{outcome="{k}"}} {n}\n'
+                for k, n in live_count.items())
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", "text/plain; version=0.0.4")
         self.end_headers()
         self.wfile.write(text.encode())
 
 
-def serve():
-    print("gateway on http://127.0.0.1:8770  (Ctrl-C to stop)")
-    print("  POST /v1/generate  {\"user\":\"A\",\"prompt\":\"hi\",\"max_tokens\":8}")
-    print("  GET  /metrics")
-    ThreadingHTTPServer(("127.0.0.1", 8770), Handler).serve_forever()
-
-
 if __name__ == "__main__":
     if "--serve" in sys.argv:
-        serve()
+        print("gateway on http://127.0.0.1:8770  (Ctrl-C to stop)",
+              flush=True)
+        ThreadingHTTPServer(("127.0.0.1", 8770), Handler).serve_forever()
     else:
-        simulate()
+        report()
