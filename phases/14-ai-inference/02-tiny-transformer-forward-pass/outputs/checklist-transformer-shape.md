@@ -1,57 +1,39 @@
 ---
 name: checklist-transformer-shape
-description: The parts of one transformer layer in order, what breaks when each is removed, and how to sanity-check a model card's layers, width, and parameter count against the memory bill.
+description: The parts of a transformer layer in order, what breaks without each one, and how to count a model's weights from its config file.
 phase: 14
 lesson: 02
 ---
 
 # Checklist: Reading a Transformer by Its Shape
 
-One layer, in the order it runs (from `code/tiny_transformer.py`):
+## The parts, in order
 
-- [ ] **Embed**: token ID → vector (`d_model` numbers), plus position
-  vector added. Remove position: word order vanishes ("reads the model"
-  becomes "the model reads").
-- [ ] **Project Q, K, V**: three learned matrices applied to every
-  token. Remove: attention can only match tokens by raw embedding
-  similarity, not by learned relevance.
-- [ ] **Scores** `QK^T / sqrt(d)`, an `n × n` matrix of match scores,
-  with a **causal mask** zeroing every `j > i` entry before softmax
-  (position 0 attends only to itself). Remove the `sqrt(d)`: softmax
-  saturates to one-hot and training chokes. Remove the mask: the model
-  peeks at future tokens that won't exist during generation.
-- [ ] **Softmax rows, mix values**: each token's new vector is a weighted
-  average of values. This is the *only* step where tokens exchange
-  information.
-- [ ] **Output projection + residual + layernorm**: `x + Wo·attended`,
-  rescaled. Remove the residual: a 96-layer stack cannot be trained.
-- [ ] **MLP per token**: expand, ReLU, project back. Remove it: the
-  layer can mix but barely transform; depth stops adding expressiveness.
-- [ ] **Repeat per layer; score last position** against the vocabulary
-  → logits → softmax (Lesson 01). Only the last position's distribution
-  is used for the next token.
+| Part | Job | Without it |
+|---|---|---|
+| Embedding | token number to vector | nothing to compute with |
+| Position (RoPE) | tells tokens where they are | "dog bites man" = "man bites dog" |
+| Query, key, value | ask, be found, contribute | tokens cannot choose what to read |
+| Scale by 1/sqrt(d) | keeps scores moderate | softmax puts everything on one token |
+| Causal mask | hides later tokens | the model cheats in training, and caching breaks |
+| Residual (+) | adds a correction | deep stacks cannot be trained |
+| MLP | works on each token alone | most of the model's capacity is gone |
 
----
+## Count the weights from config.json
 
-## Sanity-check any model card
+With `d` = hidden_size, `h` = head size, `k` = num_key_value_heads, `m` = intermediate_size:
 
-- [ ] **Parameters ≈ layers × (attention + MLP matrices)**. Roughly:
-  per layer ≈ `4·d²` (Q,K,V,O) `+ 2·d·hidden` (MLP, often ≈8·d² with
-  hidden≈4d). Toy check: 1 layer, d=8, hidden=16 → attention 4·64=256,
-  MLP 2·8·16=256, embeddings 96+128 → 736 total, matching the program.
-- [ ] **Bytes = parameters × bytes-per-parameter** (fp32=4, fp16=2,
-  int8=1): 7B in fp16 = 14 GB must fit in accelerator memory *alongside*
-  the KV cache (Lesson 03) before a single token is served.
-- [ ] **Context cost is quadratic in the attention matrix** (`n²` scores
-  per layer without fused kernels), a "128k context" claim is also a
-  latency and memory claim, not just a feature.
-- [ ] **Vocabulary size is a real dimension**: embedding and output
-  matrices are `vocab × d`. A 256k vocabulary at d=4096 is ~1B
-  parameters before layer one.
+- [ ] Queries and output, per layer: `2 x d x d` (when heads x h = d)
+- [ ] Keys and values, per layer: `2 x (k x h) x d`
+- [ ] MLP, per layer: `3 x m x d` for SwiGLU, `2 x m x d` for ReLU
+- [ ] Normalisation, per layer: `2 x d`
+- [ ] Embedding table: `vocab_size x d`. Count it twice if `tie_word_embeddings` is false.
+- [ ] Final normalisation: `d`
 
----
+SmolLM2-135M (30 layers, d=576, k=3, h=64, m=1536, vocab=49152) gives **134,515,008**, which matches
+the published file exactly. (Some models add small bias vectors.)
 
-**Sources:** Vaswani et al., "Attention Is All You Need", 2017
-(arXiv:1706.03762). All shapes and counts above are produced by
-`code/tiny_transformer.py`; substitute a model card's layers/d_model
-before quoting its bill.
+## When someone shows you an attention map
+
+- [ ] Did they also show a case where the answer should change? High attention on the right word does
+  not mean it was used.

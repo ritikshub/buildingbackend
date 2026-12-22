@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "In attention, what do the query, key, and value projections each represent?",
+    "question": "In the tea and coffee example, the text stayed the same but the answer changed from 'tea' to 'coffee'. What changed?",
     "options": [
-      "Query is the prompt, key is the answer, value is the training data",
-      "Query is what a token looks for, key is what a token advertises so it can be found, and value is what a token contributes when attended to",
-      "Query, key, and value are three copies of the same embedding used for redundancy",
-      "Query generates text, key decrypts it, value stores it"
+      "The keys",
+      "The values",
+      "The query",
+      "The softmax"
     ],
-    "correct": 1,
-    "explanation": "Each token is projected three ways by three learned matrices. Scores come from query-key dot products scaled by 1/sqrt(d), softmax turns each row into weights summing to 1, and the output is the weighted average of the values. The values are the only thing attention actually mixes; queries and keys only decide the mixing weights."
+    "correct": 2,
+    "explanation": "The query says what the current position is looking for. Asha's query [3, 0] matches the key of 'tea'; Ravi's query [0, 3] matches the key of 'coffee'."
   },
   {
     "stage": "check",
-    "question": "Why does the toy model's generation loop produce 'always always always...'?",
+    "question": "A query is [3, 0] and a key is [1, 0]. What is the score before scaling?",
     "options": [
-      "Because attention is broken and defaults to the last token",
-      "Because the weights are seeded random (untrained), so 'always' happened to win the argmax after 'reads', and then kept winning after itself. It is a decoding pathology of an untrained/greedy setup, not a transformer requirement",
-      "Because transformers always repeat the previous token on step two",
-      "Because layernorm forces all vectors to be identical"
+      "3",
+      "4",
+      "0",
+      "1"
     ],
-    "correct": 1,
-    "explanation": "Nothing is trained: the matrices are gauss(0, 0.6) draws from seed 11. 'always' won the first greedy step (p=0.42) and kept winning. Trained models loop too, repetition is a known decoding failure that sampling settings and penalties (Lesson 04) exist to fight."
+    "correct": 0,
+    "explanation": "A dot product multiplies matching positions and adds them: 3 x 1 + 0 x 0 = 3."
   },
   {
     "stage": "post",
-    "question": "A model advertises a 128,000-token context window. What does the n x n attention structure imply?",
+    "question": "What does the causal mask make possible later, in Lesson 03?",
     "options": [
-      "Nothing: attention cost is linear in context length",
-      "Per layer, the score matrix has n^2 entries (about 1.6e10 at 128k), so cost and memory grow quadratically with context length unless fused/sparse kernels avoid materializing it. Long context is a cost claim, not just a feature",
-      "Context length only affects the embedding table size",
-      "The context window is free because tokens are cached"
+      "Paying attention to longer texts than the model ever saw while it was being trained",
+      "Smaller weights",
+      "Several heads in one layer",
+      "Keeping keys and values, because new words never change old ones"
     ],
-    "correct": 1,
-    "explanation": "Scores are computed for every ordered pair of positions: n^2 per layer. Fused kernels (FlashAttention) avoid materializing the matrix but the arithmetic/comparison work still grows superlinearly, which is why long-context inference is priced and engineered differently (Lesson 03)."
+    "correct": 3,
+    "explanation": "If a position can only look backwards, then adding a word cannot affect anything computed for earlier words. So their keys and values can be stored and reused exactly."
   },
   {
     "stage": "post",
-    "question": "What breaks if you remove the residual connection (x + attention(x)) from each layer?",
+    "question": "A real model's heads gave 'coffee' a weight of 0.78, and the model still did not answer 'coffee'. What should you conclude?",
     "options": [
-      "Nothing; it is only an optimization",
-      "Deep stacks become hard/unable to train: without an identity path, information and gradients must pass through every layer's transform, and a 96-layer model effectively cannot learn. The residual lets a layer act as a no-op when it has nothing to add",
-      "Attention weights stop summing to 1",
-      "The vocabulary logits become negative"
+      "The attention weights must have been computed wrongly",
+      "Looking at the right word does not guarantee using it",
+      "The causal mask hid the word",
+      "The model needs a larger vocabulary"
     ],
     "correct": 1,
-    "explanation": "The residual stream is the communication highway of a transformer: each layer reads from it and adds a correction. Removing it forces all signal through every matrix in sequence. Layernorm keeps magnitudes sane, but only the residual preserves an untransformed path for information and gradients across depth."
+    "explanation": "Attention shows where information could flow. Whether later layers use it is another matter, and a tiny model often does not. One good-looking attention map is not evidence of reasoning."
+  },
+  {
+    "stage": "post",
+    "question": "In which part of a transformer layer do tokens exchange information?",
+    "options": [
+      "The MLP",
+      "The normalisation step",
+      "Attention",
+      "The residual connection"
+    ],
+    "correct": 2,
+    "explanation": "Attention mixes values from other tokens. The MLP, the normalisation and the residual addition all work on one token's vector at a time."
   }
 ]

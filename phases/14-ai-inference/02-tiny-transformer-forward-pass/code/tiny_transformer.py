@@ -1,7 +1,8 @@
 """
 A tiny transformer forward pass, built from lists and loops.
 
-One layer, d_model=8, vocabulary of 12 tokens. Every matrix is seeded
+Section 1 does attention by hand: two-number vectors chosen so that you
+can check every step with a pencil. Sections 2-5 run a whole layer. One layer, d_model=8, vocabulary of 12 tokens. Every matrix is seeded
 random numbers -- real weights are TRAINED, ours are not, so the output
 words are gibberish. The mechanics are identical to production: embed,
 project to Q/K/V, scaled dot-product attention, residual + layernorm,
@@ -120,6 +121,36 @@ def fmt_row(vals, width=7):
     return "[" + " ".join(f"{v:>{width}.2f}" for v in vals) + "]"
 
 
+def attention_by_hand():
+    """'Asha ordered tea. Ravi ordered coffee. Asha ordered ...'
+
+    We pick the vectors instead of training them, so the match is
+    visible: a drink's KEY says whose it is, the QUERY says whose drink
+    we want, and the VALUE says which drink it was.
+    """
+    owner = {"Asha": [1, 0], "Ravi": [0, 1]}
+    memory = [("tea", owner["Asha"], [1, 0]),       # word, key, value
+              ("coffee", owner["Ravi"], [0, 1])]
+    drinks = ["tea", "coffee"]
+    print("  text: Asha ordered tea. Ravi ordered coffee. Asha ordered ...")
+    print("  bigram (Lesson 01) after 'ordered': tea 1 time, coffee 1 time"
+          " -> 50% / 50%")
+    for person in ("Asha", "Ravi"):
+        query = [3 * v for v in owner[person]]      # 3 = how sure we are
+        scores = [sum(a * b for a, b in zip(query, key))
+                  for _, key, _ in memory]
+        scaled = [s / math.sqrt(2) for s in scores]
+        weights = softmax(scaled)
+        mix = [sum(w * val[j] for w, (_, _, val) in zip(weights, memory))
+               for j in range(2)]
+        print(f"  query for {person}: {query}")
+        for (word, key, _), s, sc, w in zip(memory, scores, scaled, weights):
+            print(f"    . key of {word:<7}{key} = {s}   / sqrt(2) = {sc:.2f}"
+                  f"   softmax = {w:.3f}")
+        print(f"    mix of values = {[round(v, 3) for v in mix]}"
+              f"  -> {drinks[mix.index(max(mix))]!r}")
+
+
 def main():
     print("Phase 14 · Lesson 02 · A Tiny Transformer Forward Pass")
     print(f"standard library only; 1 layer, d_model={D}, vocab={len(VOCAB)}, seeded")
@@ -130,13 +161,16 @@ def main():
     ids = [VOCAB.index(w) for w in prompt]
     out = model.forward(ids)
 
-    banner(1, "EMBED: TOKEN VECTOR + POSITION VECTOR")
+    banner(1, "ATTENTION BY HAND: WHO ORDERED WHAT?")
+    attention_by_hand()
+
+    banner(2, "EMBED: TOKEN VECTOR + POSITION VECTOR")
     print(f"  prompt tokens: {prompt}  ids: {ids}")
     print(f"  x[0] (token 'the' at position 0) = {fmt_row(out['x'][0])}")
     print("  every position starts as a length-8 vector; position is added,")
     print("  not concatenated, so the vector still has length 8.")
 
-    banner(2, "ATTENTION: EACH POSITION WEIGHS EVERY OTHER POSITION")
+    banner(3, "ATTENTION: EACH POSITION WEIGHS EVERY OTHER POSITION")
     print("  attention weights (rows sum to 1):")
     for tok, row in zip(prompt, out["weights"]):
         print(f"    {tok:<8} {fmt_row(row)}   <- reading {tok!r}, weights on {prompt}")
@@ -144,7 +178,7 @@ def main():
     print("  softmax(QK^T / sqrt(d)). The matrix is n x n: at n=3 it is 3x3;")
     print("  the cost of this matrix grows with the SQUARE of context length.")
 
-    banner(3, "LAST POSITION -> LOGITS -> PROBABILITIES")
+    banner(4, "LAST POSITION -> LOGITS -> PROBABILITIES")
     order = sorted(range(len(VOCAB)), key=lambda i: out["probs"][i],
                    reverse=True)
     for i in order[:5]:
@@ -153,7 +187,7 @@ def main():
     print("  top-5 of 12. The weights are random, so the words are noise --")
     print("  training is what would make 'predicts'/'reads' win here.")
 
-    banner(4, "GENERATION, NAIVE: RE-RUN EVERYTHING PER TOKEN (NO CACHE)")
+    banner(5, "GENERATION, NAIVE: RE-RUN EVERYTHING PER TOKEN (NO CACHE)")
     seq = list(ids)
     for step in range(1, 7):
         probs = model.forward(seq)["probs"]
@@ -167,6 +201,15 @@ def main():
     print("  each step re-embedded and re-attended ALL previous tokens.")
     print("  Lesson 03 caches the K/V vectors so a step only computes the")
     print("  new token -- same probabilities, a fraction of the work.")
+
+    banner(6, "THE CAUSAL MASK, PROVED: ADDING WORDS CANNOT CHANGE THE PAST")
+    short = model.forward(ids)["weights"]
+    longer = model.forward(ids + [VOCAB.index("tokens")])["weights"]
+    same = all(abs(a - b) < 1e-12 for ra, rb in zip(short, longer)
+               for a, b in zip(ra, rb))
+    print("  attention rows for 'the model reads', alone and with one more")
+    print(f"  word appended: identical = {same}. This is what makes the")
+    print("  cache in Lesson 03 exact rather than an approximation.")
 
 
 if __name__ == "__main__":
