@@ -1,13 +1,12 @@
 """
-Byte-pair encoding (BPE): train a tokenizer by merging frequent pairs.
+Byte-pair encoding (BPE): learn a tokenizer from text, then use it.
 
-Starts from single characters (bytes), repeatedly merges the most
-frequent adjacent pair into a new token, and records the merges in
-order. Encoding then replays those merges. Byte-level start means ANY
-text is encodable -- unseen words fall back to smaller pieces, never
-to an unknown-token error.
+Starts from the 256 possible bytes, repeatedly glues the most frequent
+neighbouring pair into a new token, and records the merges in order.
+Encoding replays those merges; decoding just joins bytes. Because every
+byte is already a token, any text in any language can be encoded.
 
-Docs: docs/en.md (Phase 14, Lesson 07). Standard library only, seeded.
+Docs: docs/en.md (Phase 14, Lesson 07). Standard library only.
 Run:
     python3 phases/14-ai-inference/07-tokenizers-from-scratch/code/bpe_tokenizer.py
 """
@@ -25,56 +24,70 @@ tokens are not words and words are not tokens.
 the model reads the text and the tokens follow.
 """.strip()
 
-# Pretokenization: keep words (with their leading space) together, so
-# merges never cross word boundaries -- a space belongs to the word
-# that follows it, the convention GPT-style tokenizers use.
-WORD_RE = re.compile(r"\S+|\s+")
-MERGES_TO_LEARN = 10
+# Cut text into chunks first; merges never cross a chunk. A space sticks
+# to the word AFTER it, which is why real tokens look like ' the'.
+CHUNK_RE = re.compile(r" ?\w+| ?[^\w\s]+|\s+")
 
 
-def train_bpe(text, merges_wanted):
-    words = Counter(WORD_RE.findall(text))
-    # Each word starts as its characters (bytes at production scale).
-    splits = {w: list(w) for w in words}
-    merges = []
-    for _ in range(merges_wanted):
-        pair_counts = Counter()
-        for word, pieces_count in words.items():
-            pieces = splits[word]
-            for pair in zip(pieces, pieces[1:]):
-                pair_counts[pair] += pieces_count
-        if not pair_counts:
+def merge(ids, pair, new_id):
+    """Replace every neighbouring `pair` in ids with new_id."""
+    out, i = [], 0
+    while i < len(ids):
+        if i + 1 < len(ids) and (ids[i], ids[i + 1]) == pair:
+            out.append(new_id)
+            i += 2
+        else:
+            out.append(ids[i])
+            i += 1
+    return out
+
+
+def train(text, merges_wanted):
+    """Return ({pair: new_id} in learned order, {id: bytes}, counts)."""
+    chunks = Counter(CHUNK_RE.findall(text))
+    pieces = {c: list(c.encode("utf-8")) for c in chunks}
+    vocab = {i: bytes([i]) for i in range(256)}
+    merges, counts = {}, []
+    for new_id in range(256, 256 + merges_wanted):
+        pairs = Counter()
+        for chunk, times in chunks.items():
+            for pair in zip(pieces[chunk], pieces[chunk][1:]):
+                pairs[pair] += times
+        if not pairs:
             break
-        best = max(pair_counts, key=lambda p: (pair_counts[p], p))
-        merges.append((best, pair_counts[best]))
-        merged = "".join(best)
-        for word in splits:
-            pieces = splits[word]
-            out, i = [], 0
-            while i < len(pieces):
-                if i + 1 < len(pieces) and (pieces[i], pieces[i + 1]) == best:
-                    out.append(merged)
-                    i += 2
-                else:
-                    out.append(pieces[i])
-                    i += 1
-            splits[word] = out
-    return splits, merges
+        # Highest count wins; ties go to the smaller pair, so training
+        # is repeatable on every machine.
+        best = min(pairs, key=lambda p: (-pairs[p], p))
+        merges[best] = new_id
+        counts.append(pairs[best])
+        vocab[new_id] = vocab[best[0]] + vocab[best[1]]
+        for chunk in pieces:
+            pieces[chunk] = merge(pieces[chunk], best, new_id)
+    return merges, vocab, counts
 
 
-def encode(word, merges):
-    pieces = list(word)
-    for (a, b), _count in merges:      # replay merges in learned order
-        out, i = [], 0
-        while i < len(pieces):
-            if i + 1 < len(pieces) and pieces[i] == a and pieces[i + 1] == b:
-                out.append(a + b)
-                i += 2
-            else:
-                out.append(pieces[i])
-                i += 1
-        pieces = out
-    return pieces
+def encode(text, merges):
+    ids = []
+    for chunk in CHUNK_RE.findall(text):
+        part = list(chunk.encode("utf-8"))
+        while len(part) > 1:
+            # Of the pairs present, apply the one that was learned first.
+            pair = min(zip(part, part[1:]),
+                       key=lambda p: merges.get(p, float("inf")))
+            if pair not in merges:
+                break
+            part = merge(part, pair, merges[pair])
+        ids.extend(part)
+    return ids
+
+
+def decode(ids, vocab):
+    return b"".join(vocab[i] for i in ids).decode("utf-8", "replace")
+
+
+def show(ids, vocab):
+    return "|".join(vocab[i].decode("utf-8", "backslashreplace")
+                    for i in ids)
 
 
 def banner(n, title):
@@ -83,53 +96,45 @@ def banner(n, title):
 
 def main():
     print("Phase 14 · Lesson 07 · Tokenizers from Scratch (BPE)")
-    print("standard library only; merges learned from a 5-sentence corpus")
-    words = WORD_RE.findall(CORPUS)
-    print(f"  corpus: {len(CORPUS)} chars, {len(words)} pretokenized pieces,"
-          f" {len(set(words))} distinct")
+    print(f"standard library only; trained on 5 sentences,"
+          f" {len(CORPUS.encode())} bytes")
+    merges, vocab, counts = train(CORPUS, 40)
 
-    splits, merges = train_bpe(CORPUS, MERGES_TO_LEARN)
+    banner(1, "TRAINING: GLUE THE MOST COMMON PAIR, REPEAT")
+    for rank, ((a, b), new_id) in enumerate(merges.items()):
+        if rank < 12:
+            print(f"  merge {rank + 1:>2}: {show([a], vocab)!r:>8} +"
+                  f" {show([b], vocab)!r:<7}-> id {new_id}"
+                  f" {show([new_id], vocab)!r:<10} seen {counts[rank]} times")
+    print(f"  ... {len(merges)} merges, so the vocabulary is"
+          f" 256 bytes + {len(merges)} = {256 + len(merges)} tokens")
 
-    banner(1, "TRAINING: MERGE THE MOST FREQUENT PAIR, REPEAT")
-    alphabet = sorted({c for w in splits for c in w})
-    print(f"  starting alphabet: {len(alphabet)} single characters")
-    for rank, ((a, b), count) in enumerate(merges, 1):
-        print(f"    merge {rank:>2}: {a!r} + {b!r} -> {a + b!r}"
-              f"   (count {count})")
-    print(f"  vocabulary size = alphabet + merges ="
-          f" {len(alphabet)} + {len(merges)} = {len(alphabet) + len(merges)}"
-          " tokens (toy scale; production vocabularies: 32k-256k)")
+    banner(2, "ENCODE: REPLAY THE MERGES")
+    for text in ("the tokens", "tokenization", "Token", "नमस्ते", "🍕"):
+        ids = encode(text, merges)
+        ok = decode(ids, vocab) == text
+        print(f"  {text!r:<15} {len(text):>2} chars {len(text.encode()):>2}"
+              f" bytes -> {len(ids):>2} tokens  {show(ids, vocab)}"
+              f"   round trip {'ok' if ok else 'BROKEN'}")
 
-    banner(2, "ENCODING: REPLAY THE MERGES, IN ORDER")
-    for demo in (" the", " tokens", " model", " predicts"):
-        print(f"  {demo!r:<12} -> {encode(demo, merges)}")
-    unseen = " inference"
-    print(f"  unseen-ish {unseen!r} -> {encode(unseen, merges)}"
-          "  (falls back to smaller pieces, never fails)")
+    banner(3, "MORE MERGES, FEWER TOKENS, UNTIL THE CORPUS RUNS OUT")
+    known = "the tokenizer reads tokens and predicts the next token."
+    fresh = "your invoice for the month of March is ready to download."
+    print(f"  {'merges':>7} {'seen-style text':>16} {'new text':>9}")
+    for n in (0, 10, 40, 200):
+        m, _, _ = train(CORPUS, n)
+        print(f"  {len(m):>7} {len(encode(known, m)):>16}"
+              f" {len(encode(fresh, m)):>9}")
+    print(f"  both texts are about the same length ({len(known)} and"
+          f" {len(fresh)} bytes). Merges only")
+    print("  help text that looks like the training text.")
 
-    banner(3, "WHY BYTES AT THE BOTTOM: NOTHING IS UNENCODABLE")
-    sample = "π ≈ 3.14, inference!"
-    byte_pieces = [b for b in sample.encode("utf-8")]
-    print(f"  {sample!r} as UTF-8 bytes: {byte_pieces}")
-    print(f"  {len(sample)} characters -> {len(byte_pieces)} bytes."
-          " Production BPE starts here: every byte value 0-255 is a")
-    print("  guaranteed token, so any text in any language, emoji")
-    print("  included, encodes to *something* -- then merges shorten")
-    print("  the common cases. A word-level tokenizer has no such floor.")
-
-    banner(4, "THE TRADE-OFF IN ONE CORNER:")
-    text = "the tokenizer reads tokens and predicts the next token"
-    # Encode the whole sentence word-piece by word-piece (pretokenized).
-    per_word = [encode(w, merges) for w in WORD_RE.findall(text)]
-    flat = [p for wp in per_word for p in wp]
-    print(f"  {text!r}")
-    print(f"  as characters: {len(text)} symbols")
-    print(f"  as BPE tokens (10 toy merges): {len(flat)} tokens {flat}")
-    print("  every token saved is one inference step not run (Lesson 01)")
-    print("  and one KV-cache slot not filled (Lesson 03): a bigger")
-    print("  vocabulary literally shortens generation. The costs move")
-    print("  elsewhere -- a bigger embedding table, and rarer tokens")
-    print("  the model sees less training data for.")
+    banner(4, "THE SPACE BELONGS TO THE NEXT WORD")
+    for text in ("the token", "the token "):
+        ids = encode(text, merges)
+        print(f"  {text!r:<12} -> {ids}  {show(ids, vocab)!r}")
+    print("  a trailing space becomes a token of its own. The model almost")
+    print("  never saw that in training, where spaces open the next word.")
 
 
 if __name__ == "__main__":

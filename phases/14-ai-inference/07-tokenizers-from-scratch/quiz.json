@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "How does BPE training build its vocabulary?",
+    "question": "Why do language models struggle to count the letters in 'strawberry'?",
     "options": [
-      "A linguist hand-lists the most common words",
-      "Start from single bytes/characters, count adjacent pairs in a corpus, merge the most frequent pair into a new token, and repeat. The ordered merge list becomes the tokenizer",
-      "Split every word into letters and use character IDs directly",
-      "Download a dictionary of English words"
+      "They were not trained on that word often enough",
+      "The word is too long",
+      "Counting needs a higher temperature",
+      "They receive token numbers, not letters"
     ],
-    "correct": 1,
-    "explanation": "In the toy run, merges chain: t+o -> to, to+k -> tok, +e -> toke, +n -> token, +s -> tokens. Encoding replays the merges in learned rank order, so frequent chunks become single tokens and rare words decompose into whatever pieces exist."
+    "correct": 3,
+    "explanation": "After a space, 'strawberry' is a single number to this model. The letters are not in the input at all."
   },
   {
     "stage": "check",
-    "question": "An unseen word like 'inference' (not in the toy merges) is encoded. What happens?",
+    "question": "What does one step of BPE training do?",
     "options": [
-      "An unknown-token error, like Lesson 01's regex tokenizer",
-      "It decomposes into smaller pieces ('i','n','f','e','re','n','c','e') via whatever merges apply -- byte-level BPE never fails, it just spends more tokens",
-      "It is skipped silently",
-      "The tokenizer downloads it from the internet"
+      "Glues the most common neighbouring pair into a new token",
+      "Adds the most common word that is still missing from a dictionary",
+      "Removes the rarest token",
+      "Splits the longest token in two"
     ],
-    "correct": 1,
-    "explanation": "Starting from bytes guarantees coverage: every byte is a token, and merges only shorten common cases. Word-level tokenizers have no floor and produce ID -1 style failures (Lesson 01's capital-I demo); byte-level BPE degrades in length, not in correctness."
+    "correct": 0,
+    "explanation": "Count all neighbouring pairs, merge the most frequent, repeat. Whole words appear on their own because their bytes keep turning up together."
   },
   {
     "stage": "post",
-    "question": "Why does a larger vocabulary help serving, and what does it cost?",
+    "question": "The same sentence cost 5 tokens in English and 26 in Hindi. What is the main reason?",
     "options": [
-      "It helps nothing; vocabulary size is cosmetic",
-      "It shortens sequences: fewer tokens per text means fewer decode steps and less KV cache. It costs a larger embedding table (vocab x d_model parameters) and thinner training data per rare token",
-      "It makes the model smarter per token by definition",
-      "It reduces the need for a tokenizer file"
+      "Hindi grammar is more complex",
+      "The model translates it internally",
+      "More bytes per letter, and few merges learned from Hindi",
+      "Hindi sentences have more words"
     ],
-    "correct": 1,
-    "explanation": "Toy measurement: 54 characters become 33 tokens with just 10 merges, and production vocabularies (32k-256k) compress far harder. Each saved token is a decode step (Lesson 01) and a KV slot (Lesson 03) not spent -- paid for in embedding memory and tail-token quality."
+    "correct": 2,
+    "explanation": "Devanagari uses 3 bytes per character, and merges come from the training text, so with little Hindi in it the bytes stay unglued. In this example each effect roughly doubles the count."
   },
   {
     "stage": "post",
-    "question": "Your English-tuned tokenizer bills a support product mostly in Hindi and Tamil logs by the character. What is the risk?",
+    "question": "You load the weights of one model with the tokenizer of another. Both have the same vocabulary size. What happens?",
     "options": [
-      "None; compression is uniform across languages",
-      "Merges were learned mostly from English, so other scripts tokenize into more tokens per character -- users pay more per character and hit context limits sooner. Measure tokens-per-character on your actual traffic before pricing by character",
-      "The tokenizer will reject non-English text",
-      "Hindi text cannot be encoded in UTF-8 bytes"
+      "Loading fails with an error about unknown tokens",
+      "The output is nonsense, without any error",
+      "It works, only slower",
+      "The tokenizer retrains itself"
     ],
     "correct": 1,
-    "explanation": "BPE merges reflect the training corpus's statistics. Byte-level coverage guarantees encodability, not efficiency: underrepresented scripts fragment into byte pieces, inflating token counts, cost, and latency. This is measurable in minutes (encode a sample of real traffic) and should be part of any per-character pricing decision."
+    "explanation": "The IDs all fit the table, so nothing complains. They simply stand for different words than the ones the model was trained with. Keep and version the two together."
+  },
+  {
+    "stage": "post",
+    "question": "A prompt template ends with a space, and answers got worse. Why?",
+    "options": [
+      "The lone space becomes its own token, which the model rarely saw in training",
+      "Spaces count double in the bill",
+      "The space separates the last word from its meaning, so the model ignores that word entirely",
+      "The tokenizer rejects trailing spaces"
+    ],
+    "correct": 0,
+    "explanation": "Spaces are normally glued to the front of the next word. A prompt ending in a space leaves an unusual lone space token, and the model now has to continue from there."
   }
 ]
