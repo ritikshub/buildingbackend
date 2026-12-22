@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "What does temperature=0.5 do to the distribution from logits [2.4, 2.1, 1.2, 0.8, 0.0, -0.8]?",
+    "question": "What does raising the temperature do?",
     "options": [
-      "It doubles every probability",
-      "It divides logits by 0.5 before softmax, doubling the gaps: the top token rises from 0.42 to 0.59 and the tail nearly vanishes. Temperature reshapes odds without changing the ranking",
-      "It keeps only the top token",
-      "It adds 0.5 to every logit"
+      "Makes the model pick from further down its own list more often",
+      "Reorders the tokens so that unusual ones move to the top of the list",
+      "Adds new tokens to the vocabulary",
+      "Gives the model more time to think"
     ],
-    "correct": 1,
-    "explanation": "softmax(logits/T): T<1 sharpens, T>1 flattens, T->0 approaches greedy argmax. At T=2.0 the toy's '.' token rises from 0.02 to 0.06. The model and ranking never change -- only how flat the lottery over its own ranking is."
+    "correct": 0,
+    "explanation": "Temperature shrinks the gaps between scores. The order stays the same, but lower-ranked tokens get a larger share of the odds."
   },
   {
     "stage": "check",
-    "question": "Top-k vs top-p: what is the difference in what they fix?",
+    "question": "The odds are 0.42, 0.31, 0.13, 0.08, 0.04 and 0.02. How many tokens does top-p 0.80 keep?",
     "options": [
-      "Top-k is for greedy decoding; top-p is for sampling",
-      "Top-k keeps a fixed COUNT of candidates; top-p keeps the smallest set reaching a probability MASS p, so the candidate set shrinks when the model is confident and grows when it is torn",
-      "They are identical; the names are regional synonyms",
-      "Top-p applies before the model runs, top-k after"
+      "1",
+      "2",
+      "3",
+      "5"
     ],
-    "correct": 1,
-    "explanation": "In the toy run top_p=0.80 keeps reads/predicts/writes, while top_p=0.95 admits five tokens. Both zero the tail and renormalize. Both exist to stop draws from tokens the model rated near-impossible, which then poison the context via autoregression."
+    "correct": 2,
+    "explanation": "Add from the top: 0.42, then 0.73, then 0.86. The third token is the one that reaches 0.80, so three stay."
   },
   {
     "stage": "post",
-    "question": "A streamed response arrives but the browser shows a JSON parse error halfway. Most likely cause and fix?",
+    "question": "Your streaming client works on your laptop and breaks for some users. It runs json.loads on each chunk it receives. What is wrong?",
     "options": [
-      "The model emitted invalid JSON as a token; regenerate",
-      "The client parsed a network CHUNK instead of a complete SSE frame: chunks split at arbitrary byte boundaries. Fix: buffer bytes until the blank-line frame terminator, then parse whole frames only",
-      "Temperature was too high; lower it",
-      "The tokens contain leading spaces; strip them in the parser"
+      "The server sends invalid JSON",
+      "JSON cannot be streamed",
+      "The users' browsers are too old to support server-sent events properly",
+      "A chunk may hold part of an event, or several events"
     ],
-    "correct": 1,
-    "explanation": "TCP/TLS chunking respects no application framing: a 7-byte slice can end mid-line or mid-codepoint. The toy delivers 188 wire bytes as 27 chunks and reassembles exactly by buffering to \\n\\n. Leading spaces in tokens (' model') are meaningful and must be preserved."
+    "correct": 3,
+    "explanation": "TCP does not preserve message boundaries. Locally each chunk usually holds exactly one event, which hides the bug. Buffer until the blank line, then parse."
   },
   {
     "stage": "post",
-    "question": "Greedy decoding from a fixed context produces 'reads reads reads reads'. The frequency penalty (subtract 1.0 per prior occurrence) turns it into reads/predicts/reads/writes. Why does this work?",
+    "question": "Users see black diamonds where an emoji should be. Why?",
     "options": [
-      "It retrains the model mid-generation",
-      "Each occurrence makes the same token's logit smaller, so after 'reads' wins once, untaxed 'predicts' beats it; the feedback loop that caused repetition is taxed instead of amplified",
-      "It raises the temperature automatically",
-      "It deletes repeated tokens from the context"
+      "The font has no emoji",
+      "One character was split over several tokens and each was decoded alone",
+      "The model does not know that emoji and prints a placeholder symbol instead",
+      "The temperature is too high"
     ],
     "correct": 1,
-    "explanation": "Autoregression feeds the model's own output back in, so a repeated phrase becomes ever more likely -- a positive feedback loop. A per-occurrence logit tax is negative feedback: crude, stateless arithmetic that breaks the loop's grip without touching the weights."
+    "explanation": "A token is a run of bytes and can end in the middle of a character. An incremental decoder holds the incomplete bytes until the character is finished."
+  },
+  {
+    "stage": "post",
+    "question": "You set temperature 0 on a hosted API and still get different answers now and then. What is a likely cause?",
+    "options": [
+      "Your request is batched with other people's, which slightly changes the arithmetic",
+      "The model learned something from the requests that came in between yours and the last",
+      "Temperature 0 means maximum randomness",
+      "The seed was reused"
+    ],
+    "correct": 0,
+    "explanation": "Batch size changes how sums are grouped on the GPU, and floating-point results depend on grouping. When two tokens are nearly tied, that can flip the winner. Never compare model text byte for byte in a test."
   }
 ]

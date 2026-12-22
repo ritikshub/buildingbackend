@@ -2,10 +2,12 @@
 Sampling controls and SSE token streaming, built and measured.
 
 Section 1: temperature, top-k, and top-p applied to one fixed logit
-vector -- same model output, four different picking rules, seeded draws.
-Section 2: a repetition penalty on greedy picks. Section 3: tokens
-framed as Server-Sent Events, chopped into arbitrary 7-byte chunks, and
-parsed back by a client that only buffers until a full frame arrives.
+vector -- same model output, different picking rules, seeded draws. Section
+4: a frequency penalty on greedy picks. Section 5: how often the unlikely
+tail gets picked. Section 6: tokens framed as Server-Sent Events, chopped
+into 7-byte chunks, and parsed back by a client that buffers until a full
+frame arrives. Section 7: one emoji that is three tokens, and the server
+bug it causes.
 
 Docs: docs/en.md (Phase 14, Lesson 04). Standard library only, seeded.
 Run:
@@ -14,6 +16,7 @@ Run:
 
 from __future__ import annotations
 
+import codecs
 import json
 import math
 import random
@@ -82,7 +85,7 @@ def main():
     print("standard library only; one fixed logit vector, seeded draws")
     print(f"  logits: {dict(zip(VOCAB, LOGITS))}")
 
-    banner(1, "TEMPERATURE: SAME LOGITS, FOUR SHAPES OF LUCK")
+    banner(1, "TEMPERATURE: SAME LOGITS, THREE SHAPES OF LUCK")
     for temp in (0.5, 1.0, 2.0):
         show(f"temperature={temp}", softmax_temp(LOGITS, temp))
     print("  T=0.5 doubles the gaps (reads dominates); T=2 halves them")
@@ -112,7 +115,7 @@ def main():
             picks = [VOCAB[draw(probs, rng)] for _ in range(5)]
             print(f"  {label:<20} -> {picks}  (seed {SEED})")
 
-    banner(4, "REPETITION PENALTY: GREEDY THAT REMEMBERS")
+    banner(4, "FREQUENCY PENALTY: GREEDY THAT REMEMBERS")
     def biased_pick(history, strength):
         # Frequency penalty: subtract strength once per prior occurrence
         # of the token (presence-only variants are offered by some APIs).
@@ -128,36 +131,78 @@ def main():
         history.append(pick)
     print(f"  greedy, no memory:        {plain}  (Lesson 02's loop)")
     print(f"  greedy + frequency pen.:  {penalized}  (each prior use taxed 1.0)")
-    print("  subtracting 1.0 per prior occurrence makes exact repeats lose")
-    print("  their grip step by step. Crude, effective, widely offered.")
+    print("  each use costs 1.0, so a repeat has to win by more every time.")
 
-    banner(5, "STREAMING: TOKENS AS SERVER-SENT EVENTS, CHUNKS BE DAMNED")
+    banner(5, "HOW OFTEN DOES THE TAIL GET PICKED?")
+    # A 50,000-token vocabulary has a long tail. Say the model gives 97%
+    # to sensible tokens and spreads 3% over thousands of bad ones.
+    for tail in (0.03, 0.01, 0.001):
+        print(f"  tail holds {tail:>5.1%} -> chance a 200-token answer"
+              f" contains at least one: {1 - (1 - tail) ** 200:.1%}")
+    print("  every step is a fresh draw, so a small tail is nearly certain")
+    print("  to be hit once in a long answer. That is the case for top-p.")
+
+    banner(6, "STREAMING: TOKENS AS SERVER-SENT EVENTS, CHUNKS BE DAMNED")
     pieces = ["The", " model", " reads", " tokens", "."]
     frames = []
     for i, piece in enumerate(pieces):
         event = {"token": piece, "index": i}
         frames.append(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+    frames.insert(2, b": ping\n\n")          # a comment: keeps the line open
+    frames.append(b'data: {"finish_reason": "stop"}\n\n')
     wire = b"".join(frames)
-    print(f"  {len(pieces)} tokens -> {len(frames)} SSE frames,"
+    print(f"  {len(pieces)} tokens + 1 ping + 1 final event,"
           f" {len(wire)} bytes on the wire. First frame:")
     print(f"    {frames[0]!r}")
     # A network does not respect frame boundaries: deliver the byte
     # stream in 7-byte chunks and let the client buffer.
     chunks = [wire[i:i + 7] for i in range(0, len(wire), 7)]
-    buffer, received = b"", []
+    buffer, received, finished = b"", [], None
     for chunk in chunks:
         buffer += chunk
         while b"\n\n" in buffer:
             frame, buffer = buffer.split(b"\n\n", 1)
-            payload = frame.decode("utf-8").removeprefix("data: ")
-            received.append(json.loads(payload)["token"])
+            if not frame.startswith(b"data: "):
+                continue                       # ": ping" is only a comment
+            event = json.loads(frame[len(b"data: "):])
+            if "finish_reason" in event:
+                finished = event["finish_reason"]
+            else:
+                received.append(event["token"])
     text = "".join(received)
-    print(f"  delivered as {len(chunks)} chunks of <=7 bytes (frames split")
-    print(f"  mid-line, mid-UTF8); client reassembled: {text!r}")
-    print(f"  exact match with the token stream: {text == ''.join(pieces)}")
+    def careless_failures(pieces_of_wire):   # the bug: chunk == event
+        bad = 0
+        for chunk in pieces_of_wire:
+            try:
+                json.loads(chunk[6:] if chunk.startswith(b"data: ")
+                           else chunk)
+            except ValueError:
+                bad += 1
+        return f"{bad}/{len(pieces_of_wire)} fail"
+    print("  parse every chunk as if it were an event:")
+    print(f"    one event per chunk (your laptop):  "
+          f"{careless_failures([f for f in frames if f[:1] != b':'])}")
+    print(f"    chunks of 7 bytes (a bad network):  "
+          f"{careless_failures(chunks)}")
+    print(f"  buffer until the blank line, same 7-byte chunks:\n    {text!r}")
+    print(f"  exact match with the token stream: {text == ''.join(pieces)}"
+          f"   finish_reason: {finished!r}")
     print("  the rule: never parse a chunk, parse a FRAME. Buffer until")
     print("  the blank line, and a disconnect becomes 'last good token',")
     print("  not corrupted text.")
+
+    banner(7, "ONE EMOJI, THREE TOKENS, AND A SERVER BUG")
+    # The real SmolLM2 tokenizer splits this emoji into three tokens that
+    # are not whole characters (Lesson 07 shows why).
+    tokens = [b" pizza", b" \xf0\x9f", b"\x8d", b"\x95", b"!"]
+    naive = "".join(t.decode("utf-8", "replace") for t in tokens)
+    print(f"  token bytes:            {tokens}")
+    print(f"  decode token by token:  {naive!r}")
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    held = [decoder.decode(t) for t in tokens]
+    print(f"  incremental decoder:    {held}")
+    print(f"  joined:                 {''.join(held)!r}")
+    print("  the fix is to send nothing until the character is complete.")
 
 
 if __name__ == "__main__":

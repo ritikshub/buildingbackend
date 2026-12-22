@@ -1,140 +1,149 @@
 # Sampling and Streaming Tokens
 
-> Temperature reshapes the lottery, top-p cuts its tail, then SSE carries each drawn token to the browser as it lands.
+> The model hands you odds. Turning odds into words, and words into bytes on a wire, is your job.
 
 ## The Problem
 
-Lesson 01 ended with a choice the model refuses to make for you: given a
-probability distribution over the vocabulary, *which token actually
-happens?* Pick the argmax every time and text is deterministic, and
-prone to the repetition loops Lesson 02 showed ("always always
-always…"). Draw purely from the probabilities and the tail of the
-distribution occasionally hands you a token the model itself rated at
-0.001%, a nonsense word that then poisons everything after it, because
-the loop feeds it back in.
+We let a real model continue "The capital of France is", always taking the most likely
+token. This is what came out:
 
-Production APIs expose knobs for exactly this decision, `temperature`,
-`top_p`, `top_k`, `max_tokens`, `seed`, and they are probability
-surgery, not vibes. This lesson performs the surgery on one fixed logit
-vector where every effect is visible in print, then solves the second
-half of the problem: getting tokens to the user *as they are generated*,
-over a byte stream that respects no frame boundaries at all.
+```console
+The capital of France is the capital of the country.
+
+The capital of France is the capital of the country.
+
+The capital of
+prompt 5 tokens, first token after 11.4 s; 23 more in 56.2 s; 28 token-passes through the model
+```
+
+It is stuck. It wrote a sentence, and the most likely thing to follow that sentence is
+the same sentence. Taking the best option at every step gave a bad result overall.
+
+The obvious fix is to roll a die instead. That has its own problem, which is a matter of
+arithmetic. Suppose the model puts 97% on sensible tokens and spreads the last 3% over
+thousands of silly ones:
+
+```console
+== 5 · HOW OFTEN DOES THE TAIL GET PICKED? ==
+  tail holds  3.0% -> chance a 200-token answer contains at least one: 99.8%
+  tail holds  1.0% -> chance a 200-token answer contains at least one: 86.6%
+  tail holds  0.1% -> chance a 200-token answer contains at least one: 18.1%
+  every step is a fresh draw, so a small tail is nearly certain
+  to be hit once in a long answer. That is the case for top-p.
+```
+
+So always picking the top token loops, and picking freely goes wrong once in nearly
+every long answer. The settings on every model API (`temperature`, `top_p`, penalties)
+exist to find a way between those two. This lesson builds them, then deals with what
+happens next: getting tokens to a browser over a network that cuts your data wherever it
+likes.
 
 ## The Concept
 
-The recipe card, before the cooking:
+### Temperature: stretch or squeeze the gaps
 
-| You want | Reach for |
-|---|---|
-| Same answer every time (tests, extraction) | temperature 0, plus a seed where offered |
-| Sane default chat | temperature ≈0.7 **or** top_p ≈0.9, one knob, not both |
-| More variety | raise **one** of temperature / top_p |
-| Stop repetition loops | a frequency/presence penalty |
-| Guaranteed parseable JSON | constrained decoding (masking, below), not sampling luck |
+**Temperature** divides every logit by T before softmax. Do it by hand for the top two
+tokens, "reads" at 2.4 and "predicts" at 2.1. The gap is 0.3:
 
-### Temperature divides the logits before softmax
+| T | Gap becomes | "reads" is more likely by |
+|---|---|---|
+| 0.5 | 0.6 | e^0.6 = 1.8 times |
+| 1 | 0.3 | e^0.3 = 1.35 times |
+| 2 | 0.15 | e^0.15 = 1.16 times |
 
-**Temperature** `T` rescales every logit before softmax:
-`softmax(logits / T)`. `T=1` is the model's own distribution. `T<1`
-(0.5, say) doubles every gap, sharpening toward the argmax; `T>1`
-flattens toward uniform, giving tail tokens real chances. As `T→0` the
-distribution collapses onto the argmax, greedy decoding is the limit
-case, not a separate algorithm:
+Low temperature makes the favourite stronger. High temperature gives outsiders a chance.
+All six tokens together:
 
-```text
-  temperature=0.5   reads=0.59  predicts=0.32  writes=0.05  always=0.02
-  temperature=1.0   reads=0.42  predicts=0.31  writes=0.13  always=0.08  tokens=0.04  .=0.02
-  temperature=2.0   reads=0.30  predicts=0.26  writes=0.16  always=0.13  tokens=0.09  .=0.06
+```console
+== 1 · TEMPERATURE: SAME LOGITS, THREE SHAPES OF LUCK ==
+  temperature=0.5              reads=0.59  predicts=0.32  writes=0.05  always=0.02  tokens=0.00
+  temperature=1.0              reads=0.42  predicts=0.31  writes=0.13  always=0.08  tokens=0.04  .=0.02
+  temperature=2.0              reads=0.30  predicts=0.26  writes=0.16  always=0.13  tokens=0.09  .=0.06
+  T=0.5 doubles the gaps (reads dominates); T=2 halves them
+  (even '.' becomes a real possibility). The model did not
+  change -- only how flat the lottery is.
 ```
 
-Same logits throughout, temperature changes only how flat the lottery
-is. Two operational notes: at very low temperature, floating-point ties
-and batch-dependent kernel reductions can still flip argmaxes, so
-"temperature 0" is *usually* deterministic, not a proof; and a `seed`
-parameter (where an API offers one) pins the random draws, which is
-what makes a flaky generation reproducible in a bug report.
+The *order* never changes, only the odds. High temperature is not a creativity dial; it
+makes the model pick further down its own list. At T = 0 there is nothing to divide by,
+so APIs treat it as "take the top one".
 
-### Top-k and top-p delete the tail before drawing
+### Top-k and top-p: cut off the tail
 
-Sampling from the raw distribution means eventually drawing from its
-tail. Two filters cut the tail, in different currencies:
+Instead of making silly tokens rare, remove them:
 
-- **Top-k** keeps only the *k* most probable tokens, zeroes the rest,
-  renormalizes. A fixed candidate count, regardless of confidence.
-- **Top-p** (nucleus sampling) keeps the smallest set of tokens whose
-  total probability reaches *p*, zeroes the rest. When the model is
-  confident the set is tiny (`reads` at 0.59 under T=0.5 needs few
-  companions); when it is torn between candidates the set grows.
+- **Top-k** keeps the *k* best. Simple, but blind: 40 candidates when one is obvious,
+  and 40 when a thousand would do.
+- **Top-p** keeps the smallest group that adds up to *p*. When the model is sure, that
+  is one or two tokens. When it is not, it is many.
 
-```text
-  top_k(k=2)       reads=0.57  predicts=0.43
-  top_p(p=0.80)    reads=0.49  predicts=0.36  writes=0.15
-  top_p(p=0.95)    reads=0.43  predicts=0.32  writes=0.13  always=0.09  tokens=0.04
+After cutting, the survivors are scaled up so they add to 1 again:
+
+```console
+== 2 · TOP-K AND TOP-P: CUT THE TAIL BEFORE DRAWING ==
+  top_k(k=2)                   reads=0.57  predicts=0.43
+  top_p(p=0.80)                reads=0.49  predicts=0.36  writes=0.15
+  top_p(p=0.95)                reads=0.43  predicts=0.32  writes=0.13  always=0.09  tokens=0.04
+  top-k fixes a count; top-p fixes a probability mass, so the
+  candidate set shrinks when the model is confident and grows
+  when it is not. Both delete the tail that produces nonsense
+  tokens the model itself rated near-impossible.
 ```
 
-Both renormalize after cutting, the kept probabilities are divided by
-their sum so they again total 1. In APIs these compose (temperature
-first, then nucleus, is the common order), and the practical guidance is
-boring and correct: adjust **one** of temperature/top-p at a time, or
-you will not know which knob caused the weird output.
+Check the top-p 0.80 row yourself. "reads" 0.42 + "predicts" 0.31 = 0.73, not enough.
+Add "writes" at 0.13 and you pass 0.80, so three stay.
 
-### Seeded draws: reproducibility is a feature you switch on
+A sensible start is temperature 0.7 *or* top-p 0.9. Change one at a time, or you will
+not know which one did what.
 
-With seed 42 this lesson's draws are fixed sequences,
-`['predicts', 'reads', 'reads', 'reads', 'writes']` at T=1.0, which is
-the property you want in tests and evals, and the opposite of what you
-want in a product demo. Think of the seed as a preset sequence of dice
-rolls: same seed, same rolls, same picks, every run. The same seed at T=0.5 produced
-`['predicts', 'reads', 'reads', 'reads', 'predicts']`: note how the
-sharper distribution mostly agrees with itself *and* with T=1.0, because
-the top candidates are the same, temperature changes the odds, not the
-ranking.
+### Seeds, and why temperature 0 is not a promise
 
-That last sentence is the mental model to keep: filters and temperature
-reshape a fixed ranking. They cannot make the model "more creative" in
-any sense beyond drawing further down its own list, and drawing from
-further down is a quality tradeoff, not a creativity dial.
+The die is a random number generator, so fixing its **seed** fixes the rolls:
 
-### Repetition penalties tax tokens already used
-
-Even a well-tuned sampler loops, because once a phrase repeats, the
-context now contains it twice and the model finds a third occurrence
-ever more likely, autoregression's feedback again. A **frequency
-penalty** subtracts a constant from a token's logit per prior occurrence
-in the generated text (a *presence* variant subtracts once if used at
-all):
-
-```text
-  greedy, no memory:        ['reads', 'reads', 'reads', 'reads']
-  greedy + frequency pen.:  ['reads', 'predicts', 'reads', 'writes']
+```console
+== 3 · SEEDED DRAWS: SAME RULE, DIFFERENT LOTTERY TICKETS ==
+  greedy (T->0)        -> 'reads' every time
+  sample, T=1.0        -> ['predicts', 'reads', 'reads', 'reads', 'writes']  (seed 42)
+  sample, T=0.5        -> ['predicts', 'reads', 'reads', 'reads', 'predicts']  (seed 42)
+  sample, top_p=0.8    -> ['predicts', 'reads', 'reads', 'reads', 'predicts']  (seed 42)
 ```
 
-Each repeat makes the next repeat harder, "reads" wins once, then
-"predicts" (untaxed) beats taxed "reads", then "reads" returns taxed
-only once (1.4) against "writes" (1.2), then "writes" finally wins.
-Crude, stateless arithmetic on the logit vector, offered by most APIs
-under names like `frequency_penalty` / `repetition_penalty`.
+The rows look alike because the same seed gives the same five rolls each time. Only a
+roll near a boundary lands differently when the odds shift.
 
-### Beyond filters: masking tokens that cannot legally appear
+You might expect temperature 0 to be perfectly repeatable. On a hosted API it often is
+not. In 2025, engineers at Thinking Machines traced the main cause: the server batches
+your request with whoever else is there (Lesson 03), the batch size changes how sums are
+grouped inside the GPU, and floating-point addition gives slightly different results
+when regrouped. When two tokens are nearly tied, that is enough to flip the winner. So
+**other people's traffic can change your output**. Do not write a test that compares
+model text byte for byte.
 
-Filters reshape probabilities; **constrained decoding** deletes
-possibilities outright. A grammar or JSON schema defines which tokens
-may legally come next at each position; the engine sets every other
-token's logit to −∞ before sampling (a *logit mask*), so invalid output
-is not unlikely but impossible. This is how structured-output modes
-guarantee parseable JSON. The cost is real: masking fights the model's
-distribution, can degrade quality if the grammar is wrong, and adds
-per-step CPU work, which is why it is a mode you enable deliberately,
-not a default.
+### Penalties: charge for repeats
 
-### Streaming: tokens are events, not chunks
+A **frequency penalty** subtracts a fixed amount from a token's logit for each time it
+has been used. With a penalty of 1.0:
 
-Because generation is sequential and per-token expensive (Lesson 03),
-users should see tokens as they land instead of waiting for a 30-second
-response, that wait is **time-to-first-token** vs total latency, and
-streaming fixes the *perceived* half of both. The wire format in
-wide use is **Server-Sent Events** (Phase 2's SSE): an HTTP response
-with `Content-Type: text/event-stream`, carrying frames of the form
+| Step | reads | predicts | writes | Picked |
+|---|---|---|---|---|
+| 1 | 2.4 | 2.1 | 1.2 | reads |
+| 2 | 1.4 | 2.1 | 1.2 | predicts |
+| 3 | 1.4 | 1.1 | 1.2 | reads |
+| 4 | 0.4 | 1.1 | 1.2 | writes |
+
+Without it, greedy would say "reads" four times. A **presence penalty** charges once,
+however often the token was used. `repetition_penalty`, found in many open-source
+engines, *divides or multiplies* the logit instead, so its neutral value is 1 and not 0.
+Copying a number from one setting to the other is a common mistake.
+
+Penalties hit everything that repeats, including things that should. In JSON, quotes and
+braces appear constantly, and a strong penalty will push the model away from them.
+
+### Streaming: read frames, never chunks
+
+A 500-token answer can take ten seconds. Nobody waits for that in silence, so servers
+send each token as it is made, usually as **Server-Sent Events** (Phase 2, Lesson 12).
+Each event is a line starting with `data:` and ends with a blank line:
 
 ```text
 data: {"token": "The", "index": 0}
@@ -143,160 +152,171 @@ data: {"token": " model", "index": 1}
 
 ```
 
-Note the leading space in `" model"`: tokens are sub-word pieces, and
-reassembly is plain concatenation, spaces and all. A final frame carries
-the finish reason and usage counts, which is how the client learns the
-stream ended normally rather than being cut.
+The space in `" model"` belongs to the token. Join tokens with nothing in between and
+the text is right.
 
-The network, however, delivers bytes in arbitrary chunks: a 7-byte slice
-can end mid-line, mid-JSON, mid-codepoint. The client rule is absolute:
-**never parse a chunk; parse a frame.** Buffer bytes until the blank
-line (`\n\n`) terminates a frame, then decode that frame whole:
+TCP moves bytes, not events. It may deliver half an event, or three at once. We cut the
+stream every 7 bytes and tried both ways of reading it:
 
-```text
-  delivered as 27 chunks of <=7 bytes (frames split mid-line, mid-UTF8);
-  client reassembled: 'The model reads tokens.'
-  exact match with the token stream: True
+```console
+== 6 · STREAMING: TOKENS AS SERVER-SENT EVENTS, CHUNKS BE DAMNED ==
+  5 tokens + 1 ping + 1 final event, 229 bytes on the wire. First frame:
+    b'data: {"token": "The", "index": 0}\n\n'
+  parse every chunk as if it were an event:
+    one event per chunk (your laptop):  0/6 fail
+    chunks of 7 bytes (a bad network):  32/33 fail
+  buffer until the blank line, same 7-byte chunks:
+    'The model reads tokens.'
+  exact match with the token stream: True   finish_reason: 'stop'
+  the rule: never parse a chunk, parse a FRAME. Buffer until
+  the blank line, and a disconnect becomes 'last good token',
+  not corrupted text.
 ```
 
-Done right, a mid-stream disconnect degrades to "everything up to the
-last complete frame is valid text", resumable state, not corruption.
-Done wrong (parsing per-chunk), the first unlucky TCP segmentation
-boundary becomes a JSON error in production. Two more streaming
-obligations follow from Lesson 03's economics: the server keeps
-generating (and billing) whether or not a slow client reads, flow
-control means buffering or backpressure, not hope, and idle timeouts
-must distinguish "model thinking" from "connection dead", usually with
-keep-alive comment frames (`: ping\n\n`).
+Look at the three chunks that did *not* fail. They were the pieces `"token"`, `"token"`
+and `"index"`, which happen to be valid JSON strings. So the careless parser does not
+even fail cleanly. And the line above it is why the bug ships: on your own machine every
+chunk tends to hold exactly one event, and the careless version passes every test.
+
+### One emoji, three tokens
+
+A token is a run of bytes, and it does not have to be a whole character. The real
+SmolLM2 tokenizer turns 🍕 into three tokens, none of which means anything alone. A
+server that converts each token to text as it arrives produces the black diamonds you
+may have seen in chat apps:
+
+```console
+== 7 · ONE EMOJI, THREE TOKENS, AND A SERVER BUG ==
+  token bytes:            [b' pizza', b' \xf0\x9f', b'\x8d', b'\x95', b'!']
+  decode token by token:  ' pizza ���!'
+  incremental decoder:    [' pizza', ' ', '', '🍕', '!']
+  joined:                 ' pizza 🍕!'
+  the fix is to send nothing until the character is complete.
+```
+
+The fix is one standard-library object, an **incremental decoder**. It holds back
+incomplete bytes and returns an empty string until the character is finished. Hindi,
+Chinese and emoji all hit this. English does not, which is why it reaches production.
 
 ```svg
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" width="100%" style="max-width:720px" role="img" aria-label="Sampling then streaming. Logits pass through temperature scaling, then top-k or top-p filtering, then a seeded draw picks one token. The token is framed as a Server-Sent Event and streamed over HTTP in arbitrary byte chunks. The client buffers until a blank line completes a frame, then appends the token. A final frame carries the finish reason.">
-  <defs>
-    <marker id="p14d-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="currentColor"/></marker>
-  </defs>
-  <text x="380" y="26" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="14" font-weight="700" fill="currentColor">Reshape the distribution, draw one token, stream the frame</text>
-  <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" fill="currentColor">
-    <rect x="20" y="70" width="150" height="52" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="95" y="92" text-anchor="middle">logits</text>
-    <text x="95" y="110" text-anchor="middle" fill-opacity="0.7">top: reads 2.4</text>
-    <rect x="210" y="70" width="190" height="52" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/>
-    <text x="305" y="92" text-anchor="middle">temperature / T</text>
-    <text x="305" y="110" text-anchor="middle" fill-opacity="0.7">T&lt;1 sharp · T&gt;1 flat</text>
-    <rect x="420" y="70" width="150" height="52" rx="8" fill="#0fa07f" fill-opacity="0.12" stroke="#0fa07f" stroke-width="1.7"/>
-    <text x="495" y="92" text-anchor="middle">top-k / top-p</text>
-    <text x="495" y="110" text-anchor="middle" fill-opacity="0.7">cut the tail</text>
-    <rect x="610" y="70" width="130" height="52" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="675" y="92" text-anchor="middle">seeded draw</text>
-    <text x="675" y="110" text-anchor="middle" fill-opacity="0.7">one token</text>
-    <line x1="170" y1="96" x2="200" y2="96" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14d-ar)"/>
-    <line x1="404" y1="96" x2="414" y2="96" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14d-ar)"/>
-    <line x1="570" y1="96" x2="600" y2="96" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14d-ar)"/>
-    <rect x="140" y="170" width="220" height="52" rx="8" fill="#0fa07f" fill-opacity="0.12" stroke="#0fa07f" stroke-width="1.7"/>
-    <text x="250" y="192" text-anchor="middle">SSE frame per token</text>
-    <text x="250" y="210" text-anchor="middle" fill-opacity="0.7">data: {...} + blank line</text>
-    <rect x="420" y="170" width="240" height="52" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="540" y="192" text-anchor="middle">client buffers frames</text>
-    <text x="540" y="210" text-anchor="middle" fill-opacity="0.7">then appends the token</text>
-    <path d="M675,122 L675,196 L668,196" fill="none" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14d-ar)"/>
-    <line x1="360" y1="196" x2="410" y2="196" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14d-ar)"/>
-    <text x="380" y="262" text-anchor="middle" fill-opacity="0.7">final frame: finish reason + usage · chunks may split anywhere</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 210" width="100%" style="max-width:720px" role="img" aria-label="Three tokens arrive one after another holding the bytes F0 9F, then 8D, then 95. The incremental decoder outputs nothing for the first two and the pizza emoji after the third, when all four bytes are present.">
+  <defs><marker id="p14d-a" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="currentColor"/></marker></defs>
+  <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="14" fill="currentColor" text-anchor="middle">
+    <text x="380" y="24" font-weight="700">Hold the bytes until they make a character</text>
+    <rect x="60" y="50" width="180" height="44" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/><text x="150" y="77">F0 9F</text>
+    <rect x="290" y="50" width="180" height="44" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/><text x="380" y="77">8D</text>
+    <rect x="520" y="50" width="180" height="44" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/><text x="610" y="77">95</text>
+    <g stroke="currentColor" stroke-width="1.7"><path d="M150 98 L150 124" marker-end="url(#p14d-a)"/><path d="M380 98 L380 124" marker-end="url(#p14d-a)"/><path d="M610 98 L610 124" marker-end="url(#p14d-a)"/></g>
+    <rect x="60" y="132" width="180" height="44" rx="8" fill="none" stroke="currentColor" stroke-dasharray="4 4" stroke-width="1.4"/><text x="150" y="159" fill-opacity="0.75">send nothing</text>
+    <rect x="290" y="132" width="180" height="44" rx="8" fill="none" stroke="currentColor" stroke-dasharray="4 4" stroke-width="1.4"/><text x="380" y="159" fill-opacity="0.75">send nothing</text>
+    <rect x="520" y="132" width="180" height="44" rx="8" fill="#0fa07f" fill-opacity="0.14" stroke="#0fa07f" stroke-width="1.7"/><text x="610" y="160">send 🍕</text>
   </g>
 </svg>
 ```
 
 ## Build It
 
-[`code/sampling_streaming.py`](code/sampling_streaming.py) operates on
-one fixed logit vector, `reads 2.4, predicts 2.1, writes 1.2, always
-0.8, tokens 0.0, . −0.8`, so every shaping effect is comparable across
-sections. The three operations are each a few lines:
+[`code/sampling_streaming.py`](code/sampling_streaming.py) uses one fixed set of six
+logits, so you can see exactly what each setting does. Top-p is the only one with any
+logic in it:
 
 ```python
-def softmax_temp(logits, temperature=1.0):
-    scaled = [x / temperature for x in logits]
-    peak = max(scaled)
-    exps = [math.exp(x - peak) for x in scaled]
-    total = sum(exps)
-    return [e / total for e in exps]
-
 def top_p(probs, p):
     order = sorted(range(len(probs)), key=lambda i: probs[i], reverse=True)
     keep, mass = set(), 0.0
-    for i in order:
+    for i in order:                 # best first
         keep.add(i)
         mass += probs[i]
-        if mass >= p:
+        if mass >= p:               # enough probability collected
             break
-    # zero the rest, renormalize
-    ...
+    out = [probs[i] if i in keep else 0.0 for i in range(len(probs))]
+    total = sum(out)
+    return [x / total for x in out]
 ```
 
-And the streaming half is a frame buffer, the piece that survives real
-networks:
+And this is a streaming reader. The inner `while` matters: one chunk can complete
+several events. So does skipping lines that carry no data, because servers send comments
+such as `: ping` to keep a quiet connection open.
 
 ```python
-buffer, received = b"", []
-for chunk in chunks:                      # arbitrary byte boundaries
+for chunk in chunks:
     buffer += chunk
-    while b"\n\n" in buffer:              # only complete frames parse
+    while b"\n\n" in buffer:
         frame, buffer = buffer.split(b"\n\n", 1)
-        payload = frame.decode("utf-8").removeprefix("data: ")
-        received.append(json.loads(payload)["token"])
+        if not frame.startswith(b"data: "):
+            continue                       # ": ping" is only a comment
+        event = json.loads(frame[len(b"data: "):])
+        if "finish_reason" in event:
+            finished = event["finish_reason"]
+        else:
+            received.append(event["token"])
 ```
 
-Run it:
+If `finished` is still empty when the connection closes, the answer was cut off. This
+reader handles the streams in this module. The full SSE format has a few more rules
+(several `data:` lines in one event, Windows line endings), so use a library for other
+people's servers.
 
 ```bash
 python3 phases/14-ai-inference/04-sampling-and-streaming/code/sampling_streaming.py
 ```
 
+**Change one thing.** In section 7, add `"नमस्ते"` to the tokens, one byte at a time.
+The naive decoder turns it into 18 black diamonds. The incremental one gets all of it
+right.
+
+Then ask the real model for something less repetitive:
+
+```bash
+python3 phases/14-ai-inference/08-model-formats-and-running-locally/code/real_model.py \
+  generate "Once upon a time" -n 14 --temperature 0.8 --seed 1
+```
+
 ```console
-== 1 · TEMPERATURE: SAME LOGITS, FOUR SHAPES OF LUCK ==
-  temperature=0.5   reads=0.59  predicts=0.32  writes=0.05  always=0.02
-  temperature=1.0   reads=0.42  predicts=0.31  writes=0.13  ...  .=0.02
-  temperature=2.0   reads=0.30  predicts=0.26  writes=0.16  ...  .=0.06
-
-== 4 · REPETITION PENALTY: GREEDY THAT REMEMBERS ==
-  greedy, no memory:        ['reads', 'reads', 'reads', 'reads']
-  greedy + frequency pen.:  ['reads', 'predicts', 'reads', 'writes']
-
-== 5 · STREAMING: TOKENS AS SERVER-SENT EVENTS, CHUNKS BE DAMNED ==
-  5 tokens -> 5 SSE frames, 188 bytes on the wire.
-  delivered as 27 chunks of <=7 bytes; client reassembled: 'The model reads tokens.'
-  exact match with the token stream: True
+Once upon a time, during the great depression, there lived a man named Mr. and
+prompt 4 tokens, first token after 9.5 s; 13 more in 33.8 s; 17 token-passes through the model
 ```
 
 ## Use It
 
-| Toy (this lesson) | Production equivalent |
+| You want | Start with |
 |---|---|
-| `softmax_temp(logits, T)` | `temperature` request parameter; T=0 ≈ greedy (with floating-point caveats) |
-| `top_k` / `top_p` filters | `top_k` / `top_p` parameters, composed after temperature in most stacks |
-| Seeded `random.Random(42)` draws | `seed` parameter where offered, pins draws for tests/evals; batching can still jostle results |
-| Frequency penalty subtraction | `frequency_penalty` / `repetition_penalty` request parameters |
-| `data: {...}\n\n` frames | SSE streaming (`text/event-stream`) or chunked JSON in provider APIs; final frame carries `finish_reason` + token usage |
-| Frame-buffer client parser | `EventSource`/fetch-stream readers in browsers and SDKs, buffering to `\n\n` is exactly their job |
-| 7-byte chunk torture test | Real TCP/TLS chunking, proxies buffering, mobile reconnects, the reason the buffer exists |
+| Extraction, classification | temperature 0 |
+| Chat | temperature 0.7 or top-p 0.9, not both |
+| It keeps repeating itself | a small frequency penalty, 0.2 to 0.5 |
+| Valid JSON every time | structured output (Lesson 11), not low temperature |
 
-The serving side has its own obligations the toy frames: flush per
-token (a buffered proxy silently converts streaming back into
-wait-for-everything, disable proxy buffering, e.g. `X-Accel-Buffering:
-no` on nginx), send keep-alive comments on long thinking pauses, and
-decide what a disconnected client's slot costs while its server-side
-generation runs on (Lesson 06 budgets this).
+Check that your model still accepts these. Several recent hosted models have removed
+them: Anthropic's documentation, for example, says its newest Claude models return a 400
+error when you send `temperature`, `top_p` or `top_k`. There you steer with instructions
+instead.
+
+On the server side of a stream:
+
+- **Flush after every event**, and turn off proxy buffering (`X-Accel-Buffering: no` for
+  nginx). Otherwise the proxy collects the whole answer and delivers it at once.
+- **Send a comment line** such as `: ping` during long silences, so idle timeouts do not
+  close the connection.
+- **End with a final event** that says why it stopped and how many tokens were used. If
+  it never arrives, the stream was cut, and the client must not treat the text as
+  complete.
 
 ## Ship It
 
-The artifact is a sampling-and-streaming checklist:
-[`outputs/checklist-sampling-streaming.md`](../outputs/checklist-sampling-streaming.md), which knob does what, sane starting values per use case, and the
-streaming failure modes (buffered proxies, partial frames, slow
-clients) to test before launch. Every claim in it is output you can
-reproduce from this lesson's code.
+[`outputs/checklist-sampling-streaming.md`](../outputs/checklist-sampling-streaming.md)
+has starting values by task and the streaming failures to test before launch.
 
 ## Key takeaways
 
-- **Temperature divides logits before softmax**: T<1 sharpens toward greedy, T>1 flattens toward uniform. It reshapes odds, never the ranking.
-- **Top-k fixes a candidate count; top-p fixes probability mass.** Both cut the tail (where nonsense lives) and renormalize. Adjust one knob at a time.
-- **Seeds pin the lottery.** Same seed + same settings = same draws, the prerequisite for reproducible tests, evals, and bug reports. Temperature 0 is *usually*, not provably, deterministic.
-- **Repetition is a decoding pathology** with a cheap partial fix: frequency/presence penalties tax already-used tokens per occurrence.
-- **Stream tokens as SSE frames, parse frames never chunks.** Buffer to the blank line; disconnects then lose at most the partial frame. Flush per token, mind proxy buffering, and end with a finish/usage frame.
+- **Always taking the best token can loop.** A real model wrote the same sentence over
+  and over.
+- **Temperature changes the odds, never the order.** Top-p removes the tail, and adapts
+  to how sure the model is.
+- **A 1% tail is hit in 87% of 200-token answers.** Small risks per token are large
+  risks per answer.
+- **Temperature 0 is not a guarantee of identical output** on a shared server, because
+  batching changes the arithmetic.
+- **Read frames, not chunks.** Buffer to the blank line, and end every stream with a
+  finish reason.
+- **A token may be part of a character.** Use an incremental decoder, or non-English
+  users get broken text.
