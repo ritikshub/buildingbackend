@@ -94,7 +94,7 @@ def main() -> None:
             counts[index[prev]][index[nxt]] += 1
     nonzero = sum(1 for row in counts for c in row if c)
     print(f"  corpus: {len(CORPUS)} sentences, {total_tokens} tokens")
-    print(f"  weights matrix: B x B = {size} x {size} = {size * size} numbers,"
+    print(f"  weights matrix: {size} x {size} = {size * size} numbers,"
           f" of which {nonzero} are non-zero")
     print("  row 'the' (what followed 'the', counted):")
     row_the = counts[index["the"]]
@@ -126,9 +126,9 @@ def main() -> None:
     print(f"  dense multiply did {multiplies} multiplications"
           f" ({size} outputs x {size} inputs) -- and because the input is"
           " one-hot,")
-    print("  12 of every 13 products were 0 x p. A real transformer feeds a")
-    print("  dense embedding vector instead, so nothing is skipped: that")
-    print("  waste is exactly why the bill in section 5 exists.")
+    print("  12 of every 13 products were 0 x p: the multiply just looks up")
+    print("  one row. A real model feeds in a dense vector, so every weight")
+    print("  takes part, and that is why the bill in section 5 is so large.")
     print("  top-3 next-token probabilities:")
     for i in top:
         print(f"    {vocab[i]!r:<12} {scores[i]:.3f}")
@@ -196,21 +196,18 @@ def main() -> None:
               f"  {cells[2]:>10.0f} GB")
     # Generating one token means running the input through every weight
     # once, so every weight must be read from memory once per token.
-    # Assumption stated, so you can swap in your own hardware: a memory
-    # system that streams 100 GB/s (order of magnitude for a serious
-    # GPU's memory bandwidth -- see Lesson 02 for why bandwidth, not
-    # arithmetic, is the ceiling).
-    bandwidth = 100e9  # bytes per second, stated assumption
+    # Published peak memory bandwidth, so real machines do a bit worse.
     weights_7b_fp16 = 7e9 * 2
-    seconds_per_token = weights_7b_fp16 / bandwidth
-    print(f"  a 7B model in fp16 holds {weights_7b_fp16 / 1e9:.0f} GB of weights;")
-    print(f"  generating 1 token reads (nearly) all of them once, so at an")
-    print(f"  assumed {bandwidth / 1e9:.0f} GB/s of memory bandwidth one token")
-    print(f"  takes at best {seconds_per_token:.2f} s -> at most"
-          f" {1 / seconds_per_token:.0f} tokens/second,")
-    print("  before any arithmetic, networking, or Python gets a say.")
-    print("  That ceiling -- not model quality -- is what the rest of this")
-    print("  phase attacks: batching, KV cache, quantization, serving.")
+    print("  a 7B model in fp16 is 14 GB, and one token reads all of it once:")
+    print(f"    {'machine':<26} {'reads':>10}  {'per token':>10}  {'at most':>14}")
+    for name, gb_per_s in (("round number for a laptop", 100),
+                           ("MacBook, base M5 chip", 153),
+                           ("NVIDIA H100 (SXM)", 3350)):
+        seconds = weights_7b_fp16 / (gb_per_s * 1e9)
+        print(f"    {name:<26} {gb_per_s:>5} GB/s  {seconds * 1000:>7.1f} ms"
+              f"  {1 / seconds:>7.0f} tok/s")
+    print("  That is one user, before any arithmetic. The rest of the phase")
+    print("  is about reading fewer bytes per token or sharing each read.")
 
 
 if __name__ == "__main__":

@@ -1,62 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "During inference, what happens to a model's weights?",
+    "question": "A real model was given 'The capital of France is' and ranked ' the' at 26% and ' Paris' at 9%. Why is 'the' on top?",
     "options": [
-      "They are adjusted slightly on every request, so the model learns from each user",
-      "They are read only. Inference multiplies inputs by the weights but never changes them; changing weights is training, which happened earlier and offline",
-      "They are discarded after the first token and reloaded from their file for each step",
-      "They are replaced by the counts from the user's own prompt"
+      "It has not learned from its training text that Paris is the capital of France",
+      "It predicts how text usually continues, and many pages continue with 'the'",
+      "Its fact table has more than one entry for France",
+      "The temperature setting was too high"
     ],
     "correct": 1,
-    "explanation": "That read-only property is the lesson's spine. The toy model 'trains' by counting transitions in five sentences (section 2), then sections 3-4 only read the resulting matrix. A real transformer's weights are updated by gradient descent during training, then frozen for serving. If inference adjusted weights per request, output would drift with traffic and no two users would get the same model."
+    "explanation": "A model has no fact table. It gives odds for the next token based on the text it was trained on, and 'The capital of France is the ...' is a common way for that sentence to go on."
   },
   {
     "stage": "check",
-    "question": "A model step outputs probabilities like reads=0.67, predicts=0.33 over the vocabulary. What is true next?",
+    "question": "Your chatbot gave two different answers to the same question. What is the most likely reason?",
     "options": [
-      "The most probable token is always emitted, so generation is deterministic",
-      "Nothing is emitted by the model itself: a picking rule (greedy argmax, or a random draw according to those probabilities) chooses one token, which is appended to the context for the next step",
-      "All tokens above a threshold are emitted together as the next word",
-      "The probabilities are sent to the user, who picks the next word"
+      "It learned from the first conversation",
+      "Its weights were updated between the two requests by other users' chats",
+      "The next token is drawn at random according to the odds",
+      "The tokenizer split the question differently"
     ],
-    "correct": 1,
-    "explanation": "The model produces a distribution, not a word. In the toy run, greedy from 'the' always yields 'the model reads tokens .', while sampling with seed 42 yields 'the next token .' and seed 1 yields 'the model predicts tokens .', same weights, same prompt, different picking rule. Temperature (Lesson 04) reshapes the distribution before the draw."
+    "correct": 2,
+    "explanation": "Sampling is a weighted die roll, so the same odds can give different picks. Weights never change during inference, and a tokenizer always splits the same text the same way."
   },
   {
     "stage": "post",
-    "question": "A 7B-parameter model stored in fp16 is served to one user at a time. Its weights occupy 14 GB, and generating a token reads nearly all weights once. At an assumed memory bandwidth of 100 GB/s, what is the best-case generation speed, and what sets it?",
+    "question": "A 7B model in fp16 runs for one user on a machine that reads 100 GB/s from memory. What limits it to about 7 tokens a second?",
     "options": [
-      "About 7 tokens/second, set by memory bandwidth: 14 GB / 100 GB/s = 0.14 s per token, regardless of how fast the arithmetic units are",
-      "About 700 tokens/second, set by the GPU's multiply-add throughput",
-      "Unbounded for a single user, because one user's tokens can be generated in parallel",
-      "About 7 tokens/second, set by the network link to the user"
+      "Reading 14 GB of weights for every token",
+      "The number of multiplications the chip can do per second",
+      "The network connection to the user",
+      "The size of the vocabulary"
     ],
     "correct": 0,
-    "explanation": "Generation is autoregressive, so tokens arrive strictly one at a time, and each step must stream the weights from memory. 14 GB at 100 GB/s is 0.14 s per token, roughly 7 tokens/second, before any arithmetic matters. That ceiling is why production serving batches many users into each weight read, caches intermediates (KV cache), and quantizes weights: all attacks on bytes moved, not on FLOPs."
+    "explanation": "7 billion weights x 2 bytes = 14 GB, and nearly all of it is read for each token. 14 / 100 = 0.14 seconds per token. Faster arithmetic does not help while it waits for memory."
   },
   {
     "stage": "post",
-    "question": "Why is a chatbot's answer length a backend problem rather than just a model setting?",
+    "question": "Why must a backend set a maximum number of output tokens?",
     "options": [
-      "It is not: the model always knows its answer length before generating",
-      "Because generation is a self-feeding loop with no natural end, the stop token is just another sampled token. Length must be bounded externally with a max-token budget, streamed token by token, and made cancellable, or one request can run (and bill) indefinitely",
-      "Because users prefer longer answers, so the interface must pad short ones",
-      "Because the tokenizer decides the length when it encodes the prompt"
+      "Models refuse to answer without one",
+      "It makes each token faster to generate",
+      "The model plans its answer to fit the limit, which improves quality",
+      "Stopping is just another token the model may or may not pick"
     ],
-    "correct": 1,
-    "explanation": "Autoregression means output length emerges one token at a time; nothing in the loop guarantees termination. Production systems therefore set max-token budgets, stream tokens as they are produced (Phase 2's SSE pattern), and support cancellation, the same shapes as any long-running, unbounded job from Phase 9, with a per-token meter attached."
+    "correct": 3,
+    "explanation": "Nothing in the loop guarantees an end. Without a limit, one request can run and cost money for as long as the model keeps choosing something other than 'stop'."
   },
   {
     "stage": "post",
-    "question": "A model is described as '2B' and stored in fp16 (2 bytes per parameter). How many parameters is that, and roughly how much space do the weights need on disk and in memory while running?",
+    "question": "A file is described as 'a 2B model in int8'. About how large is it?",
     "options": [
-      "2 million parameters; about 4 MB",
-      "2 billion parameters (2,000,000,000 dials); 2B x 2 bytes = about 4 GB, on disk as a file and in memory while serving (before KV cache)",
-      "2 bytes per parameter means the model is 2 GB regardless of parameter count",
-      "2 billion parameters; about 8 GB in fp16, halved only in int4"
+      "1 GB",
+      "2 GB",
+      "4 GB",
+      "8 GB"
     ],
     "correct": 1,
-    "explanation": "B means billion: 10^9, a thousand millions (100 crore). Size is parameters times bytes-per-parameter: 2,000,000,000 x 2 = 4,000,000,000 bytes, about 4 GB in fp16; fp32 would be 8 GB, int8 2 GB, int4 1 GB. That file must also fit in the running machine's memory, plus KV cache on top -- which is why 'does it fit?' precedes 'is it smart?' in Lesson 05."
+    "explanation": "2 billion weights x 1 byte each = 2 GB. In fp16 it would be 4 GB, in fp32 8 GB, and in int4 about 1 GB."
   }
 ]
