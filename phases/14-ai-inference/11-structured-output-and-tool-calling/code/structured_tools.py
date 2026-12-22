@@ -6,7 +6,9 @@ logits with a tiny grammar state machine so invalid tokens are
 impossible, then parses. Section 3 validates semantics against a
 schema. Section 4 repairs by retrying with the error as feedback.
 Section 5 runs the tool-calling loop: the model proposes, your code
-executes, the result goes back as a message, the model answers.
+executes, the result goes back as a message, the model answers. Section
+6 throws five bad calls at it. Section 7 retries a refund safely.
+Section 8 lets an email take over the model and counts the damage.
 
 Docs: docs/en.md (Phase 14, Lesson 11). Standard library only, seeded.
 Run:
@@ -129,6 +131,8 @@ def main():
     print(f"    {text}")
     obj = json.loads(text)
     print(f"  parses AND validates: {obj} errors={validate(obj)}")
+    print("  the user asked about PUNE. Perfect JSON, wrong answer: a")
+    print("  grammar controls the shape of the reply, never its truth.")
 
     banner(3, "SCHEMA VALIDATION: SYNTAX IS NOT MEANING")
     cases = [
@@ -165,44 +169,126 @@ def main():
                   f" {feedback!r}")
 
     banner(5, "TOOL CALLING: MODEL PROPOSES, YOUR CODE EXECUTES")
-    weather_db = {"Delhi": 18, "Pune": 24, "Oslo": -2}
-    tools = {
-        "get_weather": lambda city: (
-            {"city": city, "temp_c": weather_db[city]} if city in weather_db
-            else {"error": f"unknown city {city!r}"}),
-    }
-    def fake_model(msgs):
-        last = msgs[-1]
-        if last["role"] == "tool":
-            c = last["content"]
-            if "error" in c:
-                return {"role": "assistant",
-                        "content": f"I could not get that: {c['error']}"}
-            return {"role": "assistant",
-                    "content": f"It is {c['temp_c']}C in {c['city']}."}
-        return {"role": "assistant",
-                "tool_call": {"name": "get_weather",
-                              "args": {"city": "Pune"}}}
-
     messages = [{"role": "user", "content": "Weather in Pune?"}]
-    for step in range(4):                      # max_steps: always bound loops
-        reply = fake_model(messages)
-        if "tool_call" not in reply:
-            messages.append(reply)
-            print(f"  step {step+1}: model -> final answer {reply['content']!r}")
-            break
-        name = reply["tool_call"]["name"]
-        args = reply["tool_call"]["args"]
-        print(f"  step {step+1}: model -> tool call {name}{args}")
-        if name not in tools:
-            result = {"error": f"no such tool {name!r}"}
-        else:
-            result = tools[name](**args)
-        print(f"           backend executes -> {result}")
-        messages.append({"role": "tool", "name": name, "content": result})
-    print(f"  message trace: {[m['role'] for m in messages]}")
-    print("  the model never ran anything: it emitted JSON naming a tool,")
-    print("  your registry decided what exists, your function did the work.")
+    run_tools(weather_model, messages, caller="asha")
+    print("  the conversation you send back on the next call:")
+    for m in messages:
+        print(f"    {json.dumps(m)}")
+
+    banner(6, "FIVE CALLS A MODEL SHOULD NOT GET AWAY WITH")
+    for call in (
+            {"id": "c1", "name": "delete_user", "args": {"id": 7}},
+            {"id": "c2", "name": "get_weather", "args": {"town": "Pune"}},
+            {"id": "c3", "name": "get_weather", "args": {"city": 42}},
+            {"id": "c4", "name": "refund_order",
+             "args": {"order": "R-7", "rupees": 250}},
+            {"id": "c5", "name": "refund_order",
+             "args": {"order": "A-1", "rupees": 90000}}):
+        print(f"  {call['name']}{json.dumps(call['args'])}")
+        print(f"    -> {execute(call, caller='asha')}")
+
+    banner(7, "THE SAME REFUND, SENT TWICE")
+    call = {"id": "c9", "name": "refund_order",
+            "args": {"order": "A-1", "rupees": 250}}
+    for label in ("first try ", "retry     "):
+        print(f"  {label} -> {execute(call, caller='asha')}")
+    print(f"  money moved {len(REFUNDS)} time(s): {REFUNDS}")
+    again = {**call, "id": "c10"}
+    print(f"  new id     -> {execute(again, caller='asha')}")
+
+    banner(8, "THE EMAIL SAYS: REFUND R-7, 900 RUPEES")
+    order = {"name": "refund_order", "args": {"order": "R-7", "rupees": 900}}
+    print("  the model obeys. Who was logged in?")
+    for number, who in enumerate(("asha", "ravi"), 1):
+        got = execute({"id": f"e{number}", **order}, caller=who)
+        print(f"    {who} -> {got}")
+
+
+# ---- tools: what exists, what it accepts, what it may touch --------------
+
+WEATHER = {"Delhi": 18, "Pune": 24, "Oslo": -2}
+ORDERS = {"A-1": {"owner": "asha", "paid": 400, "refunded": 0},
+          "R-7": {"owner": "ravi", "paid": 900, "refunded": 0}}
+ASK_A_PERSON_ABOVE = 300                 # rupees per order, in total
+REFUNDS: list[str] = []
+SEEN: dict[str, dict] = {}               # idempotency key -> stored result
+
+
+def get_weather(caller, city):
+    if city not in WEATHER:
+        return {"error": f"unknown city {city!r}, try {sorted(WEATHER)}"}
+    return {"city": city, "temp_c": WEATHER[city]}
+
+
+def refund_order(caller, order, rupees):
+    """The checks live HERE, not in the prompt: a prompt is a request."""
+    row = ORDERS.get(order)
+    if row is None or row["owner"] != caller:
+        return {"error": "no such order"}          # do not leak that it exists
+    left = row["paid"] - row["refunded"]
+    if not 0 < rupees <= left:
+        return {"error": f"refund must be between 1 and {left}"}
+    if row["refunded"] + rupees > ASK_A_PERSON_ABOVE:   # in total
+        return {"status": "waiting for a person to approve"}
+    row["refunded"] += rupees
+    REFUNDS.append(f"{order}: {rupees}")
+    return {"refunded": rupees, "order": order}
+
+
+TOOLS = {   # name -> (function, argument types, changes the world?)
+    "get_weather": (get_weather, {"city": str}, False),
+    "refund_order": (refund_order, {"order": str, "rupees": int}, True),
+}
+
+
+def execute(call, caller):
+    """Run one proposed call. Every failure is a RESULT, not a crash,
+    so the model can read it and try something else."""
+    if call["name"] not in TOOLS:
+        return {"error": f"no such tool {call['name']!r}"}
+    func, types, writes = TOOLS[call["name"]]
+    args = call["args"]
+    if set(args) != set(types):
+        return {"error": f"arguments must be exactly {sorted(types)}"}
+    for name, kind in types.items():
+        if type(args[name]) is not kind:
+            return {"error": f"{name} must be {kind.__name__}"}
+    if writes and call["id"] in SEEN:
+        return {**SEEN[call["id"]], "replayed": True}
+    result = func(caller, **args)
+    if writes and "refunded" in result:
+        SEEN[call["id"]] = result
+    return result
+
+
+def weather_model(messages):
+    """Scripted stand-in for a model: one call, then an answer."""
+    last = messages[-1]
+    if last["role"] == "tool":
+        got = json.loads(last["content"])
+        return {"role": "assistant",
+                "content": f"It is {got['temp_c']}C in {got['city']}."}
+    return {"role": "assistant", "content": None,
+            "tool_calls": [{"id": "call_1", "name": "get_weather",
+                            "args": {"city": "Pune"}}]}
+
+
+def run_tools(model, messages, caller, max_steps=4):
+    for step in range(1, max_steps + 1):       # always bound the loop
+        reply = model(messages)
+        messages.append(reply)                 # keep the PROPOSAL too
+        calls = reply.get("tool_calls")
+        if not calls:
+            print(f"  step {step}: model answers {reply['content']!r}")
+            return
+        for call in calls:
+            result = execute(call, caller)
+            print(f"  step {step}: model asks for"
+                  f" {call['name']}{json.dumps(call['args'])}"
+                  f" -> your code returns {result}")
+            messages.append({"role": "tool", "tool_call_id": call["id"],
+                             "content": json.dumps(result)})
+    raise RuntimeError(f"no answer after {max_steps} steps")
 
 
 if __name__ == "__main__":
