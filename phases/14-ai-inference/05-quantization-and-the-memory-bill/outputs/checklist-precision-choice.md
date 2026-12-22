@@ -1,64 +1,42 @@
 ---
 name: checklist-precision-choice
-description: Choose a weight precision deliberately: the size and bandwidth tables at stated assumptions, the scale-granularity rule that decides quality, and the eval gate to run before trusting any quantized artifact.
+description: Choose a weight precision by file size, scale layout and your own test scores rather than by the number in the name.
 phase: 14
 lesson: 05
 ---
 
-# Checklist: Choosing a Precision Without Lying to Yourself
+# Checklist: Choosing a Precision
 
-Beginner path first (the words), then the decision (the numbers). All
-figures from `code/quantization.py`; swap in your hardware's bandwidth
-and your model's parameter count before quoting them.
+## Size
 
----
+| Model | fp16 | int8 | int4 | int4 with a scale per 32 |
+|---|---|---|---|---|
+| 7B | 14 GB | 7 GB | 3.5 GB | 3.9 GB |
+| 70B | 140 GB | 70 GB | 35 GB | 39 GB |
 
-## Part A: the vocabulary, checked against the toy
+- [ ] I used the **real file size**, plus the KV cache (Lesson 03), to see whether it fits.
 
-- [ ] **Quantization**: store weights as small integers + a scale,
-  rebuild floats inside the kernel. `scale = max|w| / range`,
-  dequantize `q × scale`.
-- [ ] **int8 / int4**: values in −127..127 (255 levels) or −7..7 in this
-  lesson's symmetric scheme; int4 packs two weights per byte (bias +8,
-  round-trip verified: 0 mismatches).
-- [ ] **Per-tensor vs per-row scale**: one scale for the whole matrix vs
-  one per row. The toy's planted outliers (30.0 vs median |w| 0.67) are
-  why this matters: see Part B.
-- [ ] **Fidelity**: cosine(y, yq) near 1 means outputs point the same
-  way even when individual weights moved: int4-per-row 0.9799,
-  int4-per-tensor 0.6634. Measure outputs, not just weights.
+## Before using a quantized file
 
-## Part B: the decision, with numbers
+- [ ] How many weights share a scale? Per tensor at 4 bits is broken. Per 32 to 128 is normal.
+- [ ] Which method? Plain rounding, or one that uses sample text (GPTQ, AWQ)?
+- [ ] Which matrices stay at higher precision?
 
-- [ ] **Know the size table cold** (bytes = params × bytes-per-param):
+## Before switching
 
-  | model | fp32 | fp16 | int8 | int4 |
-  |---|---|---|---|---|
-  | 7B | 28.0 GB | 14.0 GB | 7.0 GB | 3.5 GB |
-  | 70B | 280.0 GB | 140.0 GB | 70.0 GB | 35.0 GB |
+- [ ] Ran **my own** test questions on both versions and compared scores.
+- [ ] Looked at rare cases separately: other languages, long inputs, unusual formats.
+- [ ] Tested with my real sampling settings. In the lesson's test the top answer survived int4 while the
+  chance of a wrong one went from 6% to 30%.
+- [ ] If the KV cache is quantized too: tested long chats.
+- [ ] Measured tokens per second. Do not assume the gain.
 
-- [ ] **Know the ceiling your precision buys** (100 GB/s assumed):
-  7B fp16 → 7.1 tok/s max for one user; int8 → 14.3; int4 → 28.6.
-  Precision is latency *and* capacity, not just disk.
-- [ ] **Granularity before bits.** On the toy matrix, int4-per-tensor
-  relative error is 0.762 (mean error 0.775 > median weight 0.67, most
-  of the matrix rounded away) vs int4-per-row 0.180. One extra float per
-  row. If a quantized artifact won't tell you its scale granularity
-  (per-tensor / per-row / per-group), assume the worst row of the table.
-- [ ] **Prefer output-aware quantizers** (GPTQ/AWQ-style: levels chosen
-  to minimize output error on calibration data) over round-to-nearest,
-  especially below int8. Name the method in your model registry.
-- [ ] **Gate on evals, not vibes.** Perplexity on held-out text plus your
-  own task evals, quantized vs fp16, before and after. Averages hide
-  regressions; rare behaviors drift first, test the tails.
-- [ ] **Don't forget tenant #2**: KV cache quantizes too (int8 KV halves
-  Lesson 03's 0.5 MiB/token to 0.25 MiB). Budget weights + KV together.
-- [ ] **Verify packing exactly** (round-trip count = 0 mismatches):
-  nibble order, bias offset, scale placement. Packing bugs fail silent
- , the model just gets subtly worse.
+## What we measured (SmolLM2-135M, "Monday, Tuesday, Wednesday,")
 
----
-
-**Sources:** scale arithmetic and all errors/cosines from
-`code/quantization.py`; GPTQ/AWQ named as production patterns (output-
-error optimization on calibration data), not implemented here.
+| Weights | Top answer |
+|---|---|
+| 16-bit | Thursday 80% |
+| int8, scale per row | Thursday 81% |
+| int4, scale per 32 | Thursday 44% |
+| int4, scale per row | " and" 40% |
+| int4, scale per tensor | "cientious" 100% |

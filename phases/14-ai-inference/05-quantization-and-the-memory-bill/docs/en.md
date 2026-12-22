@@ -1,187 +1,224 @@
 # Quantization and the Memory Bill
 
-> Same matrix, quarter the bytes, if you pay for the scales. Precision is a capacity decision disguised as a file format.
+> Store each weight in 4 bits and a model keeps working, or answers "cientious" with 100% confidence. The difference is one small design choice.
 
 ## The Problem
 
-Lesson 01 priced a 7B model in fp16 at 14 GB of weights, and derived a
-hard ceiling: one user alone cannot exceed roughly 7 generated tokens
-per second at an assumed 100 GB/s of memory bandwidth, because every
-token re-reads every weight. Lesson 03 added a second memory tenant,
-the KV cache, competing for the same gigabytes.
+We asked a real model to continue "Monday, Tuesday, Wednesday,". With its original
+16-bit weights:
 
-**Quantization** attacks both bills at once: store each weight in fewer
-bits, int8 (1 byte) or int4 (half a byte, two weights packed per byte)
-instead of fp16 (2 bytes) or fp32 (4), and rebuild the float value on
-the fly during the multiply. Half the bits is half the bytes to stream
-per token, which is half the time, and half the memory. The catch is
-obvious: you have thrown away information. This lesson quantizes by
-hand, measures exactly how much damage each scheme does, and finds the
-one design decision, per-row scales, that matters most.
+```console
+'Monday, Tuesday, Wednesday,'
+  ' Thursday'     80.1%  ################################
+  ' and'           8.9%  ####
+  ' Friday'        5.6%  ##
+  ' Saturday'      1.2%  
+  ' Wednesday'     0.9%  
+```
+
+Then we rounded every weight to one of 15 levels, so it fits in 4 bits, and asked again:
+
+```console
+weights rounded to int4, one scale per tensor
+'Monday, Tuesday, Wednesday,'
+  'cientious'    100.0%  ########################################
+  'ultane'         0.0%  
+  'ζω'             0.0%  
+  ' methods'       0.0%  
+  ' so'            0.0%  
+```
+
+Not a slightly worse answer. A piece of the word "conscientious", with total confidence.
+Then we rounded to the same 15 levels again, changing only *how the levels are spaced*:
+
+```console
+weights rounded to int4, one scale per 32 weights
+'Monday, Tuesday, Wednesday,'
+  ' Thursday'     44.2%  ##################
+  ' Friday'       29.5%  ############
+  ' and'           9.9%  ####
+  ' Saturday'      3.4%  #
+  ' May'           2.3%  #
+```
+
+Thursday is back on top. The size on disk is nearly the same as the broken version. This
+lesson is about what changed between the second run and the third.
+
+The reason to bother is the bill from Lesson 01. Every token reads every weight, so a 7B
+model in fp16 moves 14 GB per token. Store the weights in a quarter of the space and you
+move a quarter of the bytes: up to four times the speed, and the model fits on a much
+cheaper machine. This is called **quantization**.
 
 ## The Concept
 
-### Symmetric quantization: one scale, integer levels
+### Four weights by hand
 
-The basic scheme needs no magic, think of rounding prices to the
-nearest 5 cents: every price moves a little, the total barely changes,
-*if* your rounding ruler is fine enough for the amounts involved. An
-int8 ruler has 256 marks, an int4 ruler only 16, and every weight is
-read against those marks. Pick
-a scale `s`; store each weight as
-the nearest integer to `w / s`, clamped to the representable range
-(−127..127 for symmetric int8, −7..7 here for int4-style levels).
-Dequantization is `q × s`. The scale is chosen so the largest weight
-just fits: `s = max|w| / 127`. Everything else is rounding error, at
-most `s/2` per weight.
+A 4-bit number has 16 possible values. We use the whole numbers from -7 to 7. To store a
+list of weights, find the largest one, and choose a **scale** so that it lands exactly
+on 7. Divide everything by the scale and round:
 
-The size arithmetic is unforgiving and wonderful:
-
-```text
-  fp32 (original)     16.0 KiB  max_err= 0.000  mean_err=0.0000  rel_err=0.000
-  int8 per-tensor      4.0 KiB  max_err= 0.118  mean_err=0.0591  rel_err=0.055
-  int8 per-row         4.0 KiB  max_err= 0.117  mean_err=0.0073  rel_err=0.012
-  int4 per-tensor      2.0 KiB  max_err= 2.139  mean_err=0.7754  rel_err=0.762
-  int4 per-row         2.0 KiB  max_err= 1.989  mean_err=0.1187  rel_err=0.180
+```console
+== 1 · FOUR WEIGHTS BY HAND ==
+  calm row: [0.7, -0.3, 0.5, 0.1]
+    scale = 0.7 / 7 = 0.100   stored = [7, -3, 5, 1]   rebuilt = [0.7, -0.3, 0.5, 0.1]
+  same row, one outlier: [0.7, -0.3, 0.5, 30.0]
+    scale = 30.0 / 7 = 4.286   stored = [0, 0, 0, 7]   rebuilt = [0.0, 0.0, 0.0, 30.0]
+  the outlier stretched the ruler until 0.7 rounds to zero.
 ```
 
-Same 4,096 weights: 16 KiB → 4 KiB (int8) → 2 KiB (int4). But look at
-the error column: int4 with a single scale for the whole matrix is
-catastrophic (relative error 0.762, the "quantized" matrix is mostly
-noise), while per-row scales cut it to 0.180. Why the difference is the
-next section, and it generalizes to every real quantizer you will meet.
-
-### Outliers poison shared scales; per-row scales quarantine them
-
-Real weight matrices are not tidy Gaussians, a few channels carry
-values tens of times larger than the typical weight (this lesson plants
-three: 30.0, −25.0, 28.0 against a median |w| of 0.67). A single
-per-tensor scale must stretch to cover the 30.0 outlier, so the step
-size becomes coarse for *every* weight: typical values of ~0.7 get
-rounded to a grid with spacing over 4 (int4 per-tensor: scale ≈ 4.3),
-which is why its mean error (0.775) exceeds the median weight itself.
-
-A **per-row scale** computes the scale from each row's own maximum. The
-row containing the outlier pays with its own precision; every other row
-keeps a fine grid. Cost: one float per row, 64 floats to quantize
-4,096 weights here, 0.006% overhead, and mean error falls 8× on int8,
-6.5× on int4. Production quantizers refine this further (per-group
-scales over blocks of channels, scales chosen to protect *activation*
-outliers too), but the principle is identical: **granularity of the
-scale is the main quality knob**, and it is nearly free in bytes.
-
-### Direction survives: why quantized models still answer
-
-Weight error sounds fatal until you measure outputs instead:
-
-```text
-  int8 per-row      cosine(y, yq)=0.9999   output rel_err=0.014
-  int4 per-row      cosine(y, yq)=0.9799   output rel_err=0.200
-  int4 per-tensor   cosine(y, yq)=0.6634   output rel_err=0.765
-```
-
-A matvec through the quantized matrix points almost the same direction
-as the original (cosine 0.98 even at int4-per-row). Errors average out
-over thousands of weights per output, and downstream softmax mainly
-cares about *relative* logits (Lesson 04). That is the empirical reason
-4-bit models remain usable.
-
-The honest caveats, which production quantizers (GPTQ, AWQ and kin) are
-built around: naive round-to-nearest minimizes *weight* error, but what
-matters is *output* error, so good schemes solve for the integer values
-that best reproduce outputs on calibration data, protecting the input
-channels that activations hit hardest. And quality still degrades,
-perplexity rises, rare behaviors drift first. Quantization is a
-measured tradeoff, and the measurement (eval suites, perplexity on held
--out text) is part of shipping it, Lesson 06's theme.
-
-### Packing int4: two weights, one byte
-
-Half a byte per weight means packing two 4-bit values per byte. Signed
-levels −8..7 bias by +8 into unsigned nibbles 0..15; high nibble is the
-first weight, low nibble the second:
-
-```text
-  64 values -> 32 bytes; round-trip mismatches: 0
-```
-
-The code verifies the round trip exactly, because packing bugs are the
-worst kind: no crash, just subtly wrong weights and a model that is
-confidently a little dumber. (Real formats go further, group scales
-stored alongside, mixed precision where sensitive layers stay fp16.)
-Dequantization happens inside the matmul kernel, fused: the GPU reads
-packed bytes and scales, and never materializes the fp16 matrix. The
-bytes saved are saved on *every token*, which is  the entire point:
-
-### Not every matrix quantizes equally
-
-Sensitivity is unevenly distributed. Embedding and output-head matrices
-often stay at higher precision, first and last layers are frequent
-exceptions, and the KV cache (Lesson 03) is its own decision,
-quantized KV errors accumulate over a long context in a way weight
-errors do not. Production formats therefore assign precision **per
-layer or per matrix**, chosen by measuring each one's effect on evals
-(mixed precision), rather than one bit-width stamped on the file. The
-toy uses one uniform scheme so the scale-granularity effect is visible;
-treat "int4 model" claims as "mostly int4, parts fp16" until inspected.
-
-### Repricing the model: bytes are tokens per second
-
-```text
-     model      fp32      fp16      int8      int4   (GB of weights)
-      7B        28.0      14.0       7.0       3.5
-      70B       280.0     140.0      70.0      35.0
-    fp16  14.0 GB/token -> at most  7.1 tokens/second (one user)
-    int8   7.0 GB/token -> at most 14.3 tokens/second (one user)
-    int4   3.5 GB/token -> at most 28.6 tokens/second (one user)
-```
-
-At the Lesson 01 bandwidth assumption, int4 quadruples the single-user
-ceiling (7.1 → 28.6 tok/s) and puts a 70B model in 35 GB, one large
-GPU's worth of memory instead of four. Quantizing the KV cache (Lesson
-03) applies the same logic to the second tenant: int8 KV halves
-0.5 MiB/token to 0.25 MiB, doubling the context that fits beside the
-weights. Precision, in other words, is not a file-format detail. It is
-your capacity plan, your latency budget, and, multiplied by tokens
-served, your unit economics, which Lesson 06 turns into prices.
+The first row survives perfectly. In the second, one weight changed from 0.1 to 30, and
+now the other three are all **zero**. They did not get less accurate. They vanished.
 
 ```svg
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" width="100%" style="max-width:720px" role="img" aria-label="Quantization. Each row of the weight matrix gets its own scale from its maximum absolute value. Weights are rounded to integer levels by dividing by the scale. Int4 levels are bias-shifted and two packed into one byte. During the matmul the kernel multiplies packed integers by the row scale on the fly, reading a quarter of the bytes of fp32.">
-  <defs>
-    <marker id="p14e-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="currentColor"/></marker>
-  </defs>
-  <text x="380" y="26" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="14" font-weight="700" fill="currentColor">One scale per row, integers in bytes, floats rebuilt in the kernel</text>
-  <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" fill="currentColor">
-    <rect x="20" y="60" width="170" height="56" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="105" y="84" text-anchor="middle">fp16 weights</text>
-    <text x="105" y="103" text-anchor="middle" fill-opacity="0.7">14 GB for 7B</text>
-    <rect x="250" y="60" width="230" height="56" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/>
-    <text x="365" y="84" text-anchor="middle">divide by row scale, round</text>
-    <text x="365" y="103" text-anchor="middle" fill-opacity="0.7">scale = rowmax / 7 (int4)</text>
-    <rect x="510" y="60" width="210" height="56" rx="8" fill="#0fa07f" fill-opacity="0.12" stroke="#0fa07f" stroke-width="1.7"/>
-    <text x="615" y="84" text-anchor="middle">2 nibbles per byte</text>
-    <text x="615" y="103" text-anchor="middle" fill-opacity="0.7">3.5 GB for 7B</text>
-    <line x1="190" y1="88" x2="240" y2="88" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14e-ar)"/>
-    <line x1="484" y1="88" x2="504" y2="88" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14e-ar)"/>
-    <rect x="190" y="160" width="380" height="56" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="380" y="184" text-anchor="middle">kernel: unpack, multiply by scale, accumulate</text>
-    <text x="380" y="203" text-anchor="middle" fill-opacity="0.7">bytes read per token fall 4x vs fp16</text>
-    <path d="M615,116 L615,188 L580,188" fill="none" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14e-ar)"/>
-    <text x="380" y="262" text-anchor="middle" fill-opacity="0.7">one scale float per row, the cheapest quality insurance there is</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 250" width="100%" style="max-width:720px" role="img" aria-label="Two number lines with fifteen marks. On the first the marks are 0.1 apart, and the weights 0.7, 0.5, 0.1 and minus 0.3 each land on a mark. On the second an outlier of 30 stretches the marks to 4.3 apart, so 0.7, 0.5 and minus 0.3 all fall next to zero and round to it.">
+  <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" fill="currentColor" text-anchor="middle">
+    <text x="380" y="24" font-size="14" font-weight="700">One outlier stretches the ruler for everybody</text>
+    <text x="40" y="62" text-anchor="start">largest is 0.7: marks 0.1 apart</text>
+    <path d="M40 100 L720 100" stroke="currentColor" stroke-width="1.6"/>
+    <g stroke="currentColor" stroke-width="1.6"><path d="M40.0 93 L40.0 107"/><path d="M88.6 93 L88.6 107"/><path d="M137.1 93 L137.1 107"/><path d="M185.7 93 L185.7 107"/><path d="M234.3 93 L234.3 107"/><path d="M282.9 93 L282.9 107"/><path d="M331.4 93 L331.4 107"/><path d="M380.0 93 L380.0 107"/><path d="M428.6 93 L428.6 107"/><path d="M477.1 93 L477.1 107"/><path d="M525.7 93 L525.7 107"/><path d="M574.3 93 L574.3 107"/><path d="M622.9 93 L622.9 107"/><path d="M671.4 93 L671.4 107"/><path d="M720.0 93 L720.0 107"/></g>
+    <g fill="#0fa07f"><circle cx="234.3" cy="100" r="6"/><circle cx="428.6" cy="100" r="6"/><circle cx="622.9" cy="100" r="6"/><circle cx="720" cy="100" r="6"/></g>
+    <text x="234.3" y="128">-0.3</text><text x="428.6" y="128">0.1</text><text x="622.9" y="128">0.5</text><text x="716" y="128">0.7</text>
+    <text x="40" y="170" text-anchor="start">largest is 30: marks 4.3 apart</text>
+    <path d="M40 206 L720 206" stroke="currentColor" stroke-width="1.6"/>
+    <g stroke="currentColor" stroke-width="1.6"><path d="M40.0 199 L40.0 213"/><path d="M88.6 199 L88.6 213"/><path d="M137.1 199 L137.1 213"/><path d="M185.7 199 L185.7 213"/><path d="M234.3 199 L234.3 213"/><path d="M282.9 199 L282.9 213"/><path d="M331.4 199 L331.4 213"/><path d="M380.0 199 L380.0 213"/><path d="M428.6 199 L428.6 213"/><path d="M477.1 199 L477.1 213"/><path d="M525.7 199 L525.7 213"/><path d="M574.3 199 L574.3 213"/><path d="M622.9 199 L622.9 213"/><path d="M671.4 199 L671.4 213"/><path d="M720.0 199 L720.0 213"/></g>
+    <g fill="#c94a12"><circle cx="376.6" cy="206" r="5"/><circle cx="385.7" cy="206" r="5"/><circle cx="388" cy="206" r="5"/><circle cx="720" cy="206" r="6"/></g>
+    <text x="381" y="234">-0.3, 0.5 and 0.7 all round to 0</text><text x="712" y="234">30</text>
   </g>
 </svg>
 ```
 
+### Real weights have outliers
+
+That example looks rigged, so we opened the model's first attention matrix:
+
+```console
+model.layers.0.self_attn.q_proj.weight: 576 x 576
+  median |w| = 0.122, largest = 5.219, 43x the median
+  int4, one scale per tensor      relative error 0.616
+  int4, one scale per row         relative error 0.177
+  int4, one scale per 32 weights  relative error 0.113
+```
+
+The biggest weight is 43 times the typical one. With one scale for the whole matrix,
+most weights round to zero, and the rounding error is 62% as large as the signal itself.
+That is the model that said "cientious".
+
+Nothing says you must use a single scale. Give **each row** its own, and an outlier only
+damages its own row. Give **every 32 weights** their own, and it only damages 31
+neighbours. The last line of that output is the setting that brought "Thursday" back.
+
+This is the most important choice in quantization, and it is not the number of bits.
+Here are all the versions on one small matrix:
+
+```console
+== 2 · SIX QUANTIZERS: SIZE AND ERROR ON THE SAME MATRIX ==
+                     weights  scales  bits/weight  mean_err  rel_err
+  fp32 (original)    16384 B     0 B        32.00    0.0000    0.000
+  int8 per-tensor     4096 B     2 B         8.00    0.0591    0.055
+  int8 per-row        4096 B   128 B         8.25    0.0073    0.012
+  int8 per-32         4096 B   256 B         8.50    0.0056    0.009
+  int4 per-tensor     2048 B     2 B         4.00    0.7754    0.762
+  int4 per-row        2048 B   128 B         4.25    0.1187    0.180
+  int4 per-32         2048 B   256 B         4.50    0.0950    0.138
+  the scales are not free: per-32 int4 is 4.5 bits, not 4.
+  A real matrix row is 576 to 4,096 wide, so per-row scales cost
+  almost nothing there. Rows here are 64 wide.
+```
+
+Compare "int8 per-tensor" with "int4 per-row" and "int4 per-32": finer scales win back
+much of what fewer bits lose.
+
+### The scales take space too
+
+The `bits/weight` column shows the cost. Each scale is a 2-byte number shared by 32
+weights, and 16 bits shared by 32 is half a bit each. So "4-bit" with this layout is
+really **4.5 bits**. That is exactly the `Q4_0` format used by llama.cpp: 32 weights in
+18 bytes, 2 for the scale and 16 for the weights.
+
+For a 7B model that means 3.9 GB, not 3.5. When you check whether a model fits, use the
+size of the file rather than the number in its name.
+
+### int8 is nearly free, int4 is a decision
+
+The same question to four versions of the real model:
+
+| Weights | Thursday | Friday | Top answer |
+|---|---|---|---|
+| Original, 16-bit | 80.1% | 5.6% | Thursday |
+| int8, one scale per row | 80.7% | 5.1% | Thursday |
+| int4, one scale per 32 | 44.2% | 29.5% | Thursday |
+| int4, one scale per row | 28.9% | 2.7% | " and" |
+| int4, one scale per tensor | not in the top 5 | not in the top 5 | "cientious" |
+
+At 8 bits you can hardly tell. At 4 bits the best version still answers correctly, but
+look at the odds: Friday went from 6% to 30%. If you *sample* from that model (Lesson
+04), it is wrong several times more often. **The top answer can stay right while the
+model gets clearly worse**, and a quick look at a few outputs will not show it.
+
+Two notes on being fair to int4. This is a tiny model, and small models have less slack;
+larger ones tolerate 4 bits much better. And we used plain rounding. Tools like **GPTQ**
+and **AWQ** run sample text through the model and choose the rounding that hurts its
+*outputs* least, which does noticeably better at the same size.
+
+### Why any of this works at all
+
+Each output of a layer adds up hundreds of products, and nearly every one is now
+slightly wrong. You would expect the errors to pile up. Measure it:
+
+```console
+== 3 · DOES THE ANSWER CHANGE? MATVEC FIDELITY ==
+  average over 200 random inputs
+                    weight error  output error   cosine
+  int8 per-tensor           5.5%          5.6%   0.9984
+  int8 per-row              1.2%          1.2%   0.9999
+  int8 per-32               0.9%          0.8%   1.0000
+  int4 per-tensor          76.2%         78.6%   0.6409
+  int4 per-row             18.0%         17.4%   0.9842
+  int4 per-32              13.8%         13.6%   0.9904
+  each output adds up 64 products, yet its error is about the
+  same size as the error in the weights: scattered errors do not pile up.
+```
+
+Compare the first two columns. The weights are off by 14%, and so is the answer. Not 14%
+times hundreds. Some roundings go up and others down, so the errors partly cancel and
+never build up in one direction. (**Cosine** measures whether two lists point the same
+way: 1.0 is identical, 0 is unrelated.)
+
+So the error does not disappear, but it does not grow either. A 14% error is one the
+network can usually live with. When one scale wipes out a whole matrix, the error is
+76%, and there is no answer left to save.
+
+### What it buys
+
+```console
+== 5 · REPRICING LESSON 01: BYTES, AND THE BANDWIDTH CEILING ==
+     model      fp32      fp16      int8      int4   (GB of weights)
+       7B      28.0      14.0       7.0       3.5
+      70B     280.0     140.0      70.0      35.0
+  7B model, one token reads (nearly) all weights once; ceiling
+  at the assumed 100 GB/s:
+    fp16  14.0 GB/token -> at most  7.1 tokens/second (one user)
+    int8   7.0 GB/token -> at most 14.3 tokens/second (one user)
+    int4   3.5 GB/token -> at most 28.6 tokens/second (one user)
+  with one fp16 scale per 32 weights, int4 is 4.5 bits: 3.9 GB
+  and 25.4 tokens/second. Quote the file size, not the bit count.
+```
+
+A 70B model at fp16 needs 140 GB, which is two 80 GB cards before any cache. At int4 it
+is about 39 GB and fits on one with room for users. That is usually the real reason to
+quantize: not disk space, but the number of GPUs.
+
+The KV cache from Lesson 03 can be quantized too, and many engines offer it at 8 bits,
+which doubles the conversations that fit. Test long chats before trusting it, because
+the cache is read again at every step.
+
 ## Build It
 
-[`code/quantization.py`](code/quantization.py) plants three 25–30×
-outliers in a seeded 64×64 Gaussian matrix, because real matrices have
-them, and because without them per-tensor quantization looks deceptively
-fine. The quantizers are the whole lesson in fifteen lines:
+[`code/quantization.py`](code/quantization.py) contains the whole idea in one short
+function. One scale per row, and calling it on slices of 32 gives you the other version:
 
 ```python
-def quantize_rows(w, levels):
-    """One scale PER ROW: an outlier only wrecks its own row's precision."""
+def quantize_rows(w, levels):              # levels = 7 for int4, 127 for int8
     dq = []
     for row in w:
         scale = max(abs(v) for v in row) / levels
@@ -190,60 +227,60 @@ def quantize_rows(w, levels):
     return dq
 ```
 
-Run it:
+Two 4-bit numbers share a byte. Add 8 so they are never negative, and put one in the
+high half and one in the low half:
+
+```python
+packed = bytes(((a + 8) << 4) | (b + 8) for a, b in zip(q[0::2], q[1::2]))
+```
 
 ```bash
 python3 phases/14-ai-inference/05-quantization-and-the-memory-bill/code/quantization.py
 ```
 
-```console
-  elements=4096  max|w|=30.0  typical |w| ~ 0.67 (median)
+Always test packing with a round trip, as section 4 does. If you swap the two halves
+nothing crashes. You get a model that is quietly worse, and no error message.
 
-  int8 per-tensor      4.0 KiB  max_err= 0.118  mean_err=0.0591  rel_err=0.055
-  int8 per-row         4.0 KiB  max_err= 0.117  mean_err=0.0073  rel_err=0.012
-  int4 per-tensor      2.0 KiB  max_err= 2.139  mean_err=0.7754  rel_err=0.762
-  int4 per-row         2.0 KiB  max_err= 1.989  mean_err=0.1187  rel_err=0.180
+**Change one thing.** Delete the line that plants the three outliers. Per-tensor int4
+improves from 0.762 to 0.142. Outliers were most of the problem.
 
-  int4 per-row      cosine(y, yq)=0.9799   output rel_err=0.200
-  int4 per-tensor   cosine(y, yq)=0.6634   output rel_err=0.765
+To repeat the experiment on the real model (under a minute each):
 
-    fp16  14.0 GB/token -> at most  7.1 tokens/second (one user)
-    int4   3.5 GB/token -> at most 28.6 tokens/second (one user)
+```bash
+S=phases/14-ai-inference/08-model-formats-and-running-locally/code/real_model.py
+python3 $S next "Monday, Tuesday, Wednesday," --bits 4 --group 0    # one scale per tensor
+python3 $S next "Monday, Tuesday, Wednesday," --bits 4 --group 32   # one per 32 weights
+python3 $S weights                                                  # look at the outliers
 ```
-
-The number to sit with: int4-per-tensor's mean error (0.775) is *larger
-than the median weight* (0.67). One shared scale, set by an outlier,
-rounded most of the matrix to zero-ish. Granularity is not a refinement;
-at 4 bits it is the difference between a model and noise.
 
 ## Use It
 
-| Toy (this lesson) | Production equivalent |
+| You see | It means |
 |---|---|
-| `quantize_tensor` / `quantize_rows` | GGUF / GPTQ / AWQ formats with per-group scales (group = block of channels), scales stored in the file |
-| Round-to-nearest by max | The baseline everyone improves on: GPTQ/AWQ choose levels to minimize output error on calibration data, protecting sensitive channels |
-| Bias +8, pack nibbles | Packed int4 kernels in llama.cpp/vLLM that dequantize inside the matmul |
-| Cosine 0.98 at int4-per-row | Why 4-bit models are shippable, and why teams still gate them on eval suites/perplexity, since averages hide regressions |
-| 3.5 GB for 7B int4 | Fits a 7B model on a consumer GPU; 70B int4 (35 GB) on one datacenter GPU instead of four |
-| (named only) KV int8 | KV-cache quantization in serving engines, same scale trick, applied per token/channel |
+| `Q8_0` (GGUF) | 8 bits plus a scale per 32 weights. Safe default if it fits |
+| `Q4_K_M` (GGUF) | About 4 to 5 bits, with sensitive matrices kept at higher precision. The usual choice for a laptop |
+| `GPTQ`, `AWQ` | 4-bit formats for GPU servers, rounded using sample text |
+| `bf16` | Not quantized. Two bytes, the same range as fp32 with fewer digits |
 
-Choosing a format in practice: fp16 when quality is paramount and
-memory is free; int8 as the conservative halving; int4 (per-group, from
-a reputable quantizer, not round-to-nearest on max) when capacity or
-cost demands it, gated on your own evals. The toy's lesson is that
-*how* matters more than *how many bits*.
+How to choose: start with the largest version that fits your memory with room for the KV
+cache. If you need to go to 4 bits, run **your own** test questions on both versions and
+compare scores. Look hardest at the rare cases, because those go first.
 
 ## Ship It
 
-The artifact is a precision decision checklist:
-[`outputs/checklist-precision-choice.md`](../outputs/checklist-precision-choice.md), the size/ceiling table, the scale-granularity rule, and the eval gate
-to run before trusting any quantized artifact. Its numbers are this
-lesson code's numbers.
+[`outputs/checklist-precision-choice.md`](../outputs/checklist-precision-choice.md) has
+the size table, the questions to ask about any quantized file, and the comparison to run
+before switching.
 
 ## Key takeaways
 
-- **Quantization stores weights as small integers plus a scale** (`s = max|w| / levels`, dequantize `q × s`), cutting bytes per weight from 4 (fp32) to 2, 1, or 0.5 (packed int4), and every token reads those bytes.
-- **Scale granularity is the quality knob.** A few outlier weights wreck a shared per-tensor scale (int4 rel. error 0.762 here); per-row/per-group scales quarantine them for ~0.006% overhead (0.180).
-- **Outputs survive better than weights**: cosine 0.98 for a matvec through int4-per-row, because errors average out and softmax cares about relative logits. Good quantizers optimize output error directly.
-- **Packing is silent-bug territory**: bias-shift, nibble order, scale placement, verify round-trips exactly, as the code does.
-- **Precision is capacity**: 7B goes 28 GB → 14 → 7 → 3.5 GB across fp32/fp16/int8/int4, and the single-user bandwidth ceiling at 100 GB/s goes 7.1 → 28.6 tok/s. The same logic halves KV-cache bytes at int8.
+- **Quantization stores weights as small whole numbers plus a scale.** Fewer bytes per
+  token means faster and cheaper.
+- **How many weights share a scale matters more than you would guess.** At 4 bits it was
+  the difference between "Thursday" and "cientious".
+- **Real weights have outliers.** The largest in one real matrix was 43 times the
+  median.
+- **Scales are not free.** "4-bit" with a scale per 32 weights is 4.5 bits. Go by file
+  size.
+- **int8 is nearly invisible. int4 needs testing**, because the top answer can stay
+  right while the odds behind it get worse.

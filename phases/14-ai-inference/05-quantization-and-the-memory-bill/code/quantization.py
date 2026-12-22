@@ -2,8 +2,8 @@
 Quantization by hand: fewer bits per weight, measured error.
 
 Builds one seeded 64x64 weight matrix (with a few planted outliers),
-quantizes it four ways -- int8/int4, per-tensor/per-row symmetric
-scales -- and reports size, error, and matvec fidelity for each. Then
+quantizes it six ways -- int8/int4 with one scale per tensor, per row,
+per 32 weights -- and reports size, error, and matvec fidelity. Then
 packs int4 two-per-byte and reprices Lesson 01's 7B model at several
 precisions. No ML libraries; round/clamp/divide only.
 
@@ -48,6 +48,17 @@ def quantize_rows(w, levels):
     return dq
 
 
+def quantize_groups(w, levels, size=32):
+    """One scale per `size` neighbours: what GGUF-style formats do."""
+    dq = []
+    for row in w:
+        out = []
+        for i in range(0, len(row), size):
+            out.extend(quantize_rows([row[i:i + size]], levels)[0])
+        dq.append(out)
+    return dq
+
+
 def errors(w, dq):
     diffs = [abs(a - b) for ra, rb in zip(w, dq) for a, b in zip(ra, rb)]
     num = math.sqrt(sum((a - b) ** 2 for ra, rb in zip(w, dq)
@@ -67,53 +78,76 @@ def cosine(a, b):
     return dot / (na * nb)
 
 
+def by_hand():
+    """Four weights, a 4-bit ruler, and what one outlier does to it."""
+    for label, row in (("calm row", [0.7, -0.3, 0.5, 0.1]),
+                       ("same row, one outlier", [0.7, -0.3, 0.5, 30.0])):
+        scale = max(abs(v) for v in row) / 7
+        q = [round(v / scale) for v in row]
+        print(f"  {label}: {row}")
+        print(f"    scale = {max(abs(v) for v in row)} / 7 = {scale:.3f}"
+              f"   stored = {q}   rebuilt = {[round(i * scale, 2) for i in q]}")
+    print("  the outlier stretched the ruler until 0.7 rounds to zero.")
+
+
 def main():
     print("Phase 14 · Lesson 05 · Quantization and the Memory Bill")
-    print(f"standard library only; one seeded {N}x{N} matrix, 4 quantizers")
+    print(f"standard library only; one seeded {N}x{N} matrix, 6 quantizers")
     rng = random.Random(SEED)
     w = [[rng.gauss(0, 1) for _ in range(N)] for _ in range(N)]
-    # Planted outliers, the way real weight matrices have them: a few
-    # channels with magnitudes 25-30x the typical value.
+    # Planted outliers. Not an exaggeration: in SmolLM2-135M's first
+    # attention matrix the largest weight is 43x the median (docs).
     w[3][10], w[17][40], w[42][5] = 30.0, -25.0, 28.0
-    x = [rng.gauss(0, 1) for _ in range(N)]
     flat = [v for row in w for v in row]
     print(f"  elements={len(flat)}  max|w|={max(abs(v) for v in flat):.1f}"
           f"  typical |w| ~ {sorted(abs(v) for v in flat)[len(flat)//2]:.2f}"
           " (median)")
 
-    banner(1, "FOUR QUANTIZERS: SIZE AND ERROR ON THE SAME MATRIX")
+    banner(1, "FOUR WEIGHTS BY HAND")
+    by_hand()
+
+    banner(2, "SIX QUANTIZERS: SIZE AND ERROR ON THE SAME MATRIX")
     variants = []
-    for name, dq, bits in (
-        ("fp32 (original)", w, 32),
-        ("int8 per-tensor", quantize_tensor(w, 127)[0], 8),
-        ("int8 per-row", quantize_rows(w, 127), 8),
-        ("int4 per-tensor", quantize_tensor(w, 7)[0], 4),
-        ("int4 per-row", quantize_rows(w, 7), 4),
+    n = len(flat)
+    print(f"  {'':<17} {'weights':>8} {'scales':>7} {'bits/weight':>12}"
+          f" {'mean_err':>9} {'rel_err':>8}")
+    for name, dq, bits, scales in (
+        ("fp32 (original)", w, 32, 0),
+        ("int8 per-tensor", quantize_tensor(w, 127)[0], 8, 1),
+        ("int8 per-row", quantize_rows(w, 127), 8, N),
+        ("int8 per-32", quantize_groups(w, 127), 8, n // 32),
+        ("int4 per-tensor", quantize_tensor(w, 7)[0], 4, 1),
+        ("int4 per-row", quantize_rows(w, 7), 4, N),
+        ("int4 per-32", quantize_groups(w, 7), 4, n // 32),
     ):
-        mx, mean, rel = errors(w, dq)
-        size_kb = len(flat) * bits / 8 / 1024
+        _, mean, rel = errors(w, dq)
         variants.append((name, dq))
-        print(f"  {name:<17} {size_kb:6.1f} KiB  max_err={mx:6.3f}"
-              f"  mean_err={mean:.4f}  rel_err={rel:.3f}")
-    print("  per-row scales quarantine the outliers: int4-per-row's error")
-    print("  is a fraction of int4-per-tensor's, for the price of one extra")
-    print("  float per row. Production quantizers (GPTQ, AWQ) go further --")
-    print("  they choose values to minimize OUTPUT error, not weight error.")
+        body, extra = n * bits // 8, scales * 2      # each scale is fp16
+        print(f"  {name:<17} {body:>6} B {extra:>5} B"
+              f" {(body + extra) * 8 / n:>12.2f} {mean:>9.4f} {rel:>8.3f}")
+    print("  the scales are not free: per-32 int4 is 4.5 bits, not 4.")
+    print("  A real matrix row is 576 to 4,096 wide, so per-row scales cost")
+    print("  almost nothing there. Rows here are 64 wide.")
 
-    banner(2, "DOES THE ANSWER CHANGE? MATVEC FIDELITY")
-    y = matvec(w, x)
+    banner(3, "DOES THE ANSWER CHANGE? MATVEC FIDELITY")
+    trials = [[rng.gauss(0, 1) for _ in range(N)] for _ in range(200)]
+    exact = [matvec(w, x) for x in trials]
+    print(f"  average over {len(trials)} random inputs")
+    print(f"  {'':<17} {'weight error':>12} {'output error':>13}"
+          f" {'cosine':>8}")
     for name, dq in variants[1:]:
-        yq = matvec(dq, x)
-        rel = math.sqrt(sum((a - b) ** 2 for a, b in zip(y, yq))) / \
-            math.sqrt(sum(a * a for a in y))
-        print(f"  {name:<17} cosine(y, yq)={cosine(y, yq):.4f}"
-              f"  output rel_err={rel:.3f}")
-    print("  direction survives quantization remarkably well -- downstream")
-    print("  softmax is mostly sensitive to relative logits (Lesson 04),")
-    print("  which is why aggressively quantized models still answer sanely")
-    print("  even though every individual weight moved a little.")
+        rels, coss = [], []
+        for x, y in zip(trials, exact):
+            yq = matvec(dq, x)
+            rels.append(math.dist(y, yq) / math.hypot(*y))
+            coss.append(cosine(y, yq))
+        print(f"  {name:<17} {errors(w, dq)[2]:>12.1%}"
+              f" {sum(rels) / len(rels):>13.1%}"
+              f" {sum(coss) / len(coss):>8.4f}")
+    print("  each output adds up 64 products, yet its error is about the")
+    print("  same size as the error in the weights: scattered errors do not pile up.")
 
-    banner(3, "PACKING INT4: TWO WEIGHTS PER BYTE")
+    banner(4, "PACKING INT4: TWO WEIGHTS PER BYTE")
     qrow = [clamp_round(v / (max(abs(u) for u in w[0]) / 7), -7, 7)
             for v in w[0]]
     packed = bytes(((a + 8) << 4) | (b + 8)
@@ -127,7 +161,7 @@ def main():
     print("  biasing by +8 maps signed -8..7 into unsigned nibbles 0..15;")
     print("  offset/packing mistakes here are silent quality bugs")
 
-    banner(4, "REPRICING LESSON 01: BYTES, AND THE BANDWIDTH CEILING")
+    banner(5, "REPRICING LESSON 01: BYTES, AND THE BANDWIDTH CEILING")
     bandwidth = 100e9  # bytes/s, the stated assumption from Lesson 01
     print(f"  {'model':>8}  {'fp32':>8}  {'fp16':>8}  {'int8':>8}  {'int4':>8}"
           "   (GB of weights)")
@@ -141,9 +175,8 @@ def main():
         gb = 7e9 * bpp / 1e9
         print(f"    {label:<5} {gb:4.1f} GB/token -> at most"
               f" {bandwidth / (gb * 1e9):4.1f} tokens/second (one user)")
-    print("  the same trick shrinks the KV cache (Lesson 03): int8 KV at")
-    print("  0.25 MiB/token instead of 0.5 MiB doubles the tokens that fit")
-    print("  beside the weights. Precision is a capacity decision.")
+    print("  with one fp16 scale per 32 weights, int4 is 4.5 bits: 3.9 GB")
+    print("  and 25.4 tokens/second. Quote the file size, not the bit count.")
 
 
 if __name__ == "__main__":

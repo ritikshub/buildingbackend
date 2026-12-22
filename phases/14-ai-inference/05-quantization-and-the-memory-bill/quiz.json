@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "In symmetric quantization, what is the scale and how is a weight stored?",
+    "question": "The largest weight in a row is 30 and you store it with levels -7 to 7. What happens to a weight of 0.7?",
     "options": [
-      "The scale is the mean weight; weights are stored as decimals",
-      "Scale = max|w| divided by the level range (127 for int8 here); each weight is stored as the nearest integer to w/scale, clamped to range, and rebuilt as q x scale inside the kernel",
-      "Weights are stored as percentages of the largest weight",
-      "The scale is random per weight"
+      "It is stored as 1",
+      "It is stored as 7",
+      "It is rounded to 0",
+      "It is stored exactly"
     ],
-    "correct": 1,
-    "explanation": "One float (the scale) plus small integers replaces each fp16/fp32 weight. Dequantization q x scale is fused into the matmul, so the saving is bytes read per token -- which, per Lesson 01, is time."
+    "correct": 2,
+    "explanation": "The scale is 30 / 7 = 4.29, and 0.7 / 4.29 = 0.16, which rounds to 0. The weight is gone."
   },
   {
     "stage": "check",
-    "question": "On the toy matrix (median |w| = 0.67, three outliers near 30), why is int4-per-tensor so bad (rel. error 0.762) while int4-per-row reaches 0.180?",
+    "question": "The same model, both times at 4 bits, answered 'cientious' once and 'Thursday' once. What was different?",
     "options": [
-      "Int4 cannot represent Gaussian weights at all",
-      "One shared scale must stretch to cover the 30.0 outlier (step ~4.3), so typical weights round to a grid coarser than themselves. Per-row scales quarantine each outlier to its own row for one float per row",
-      "Per-row scales use more bits per weight",
-      "The outliers are removed before per-row quantization"
+      "The prompt",
+      "The number of weights sharing one scale",
+      "The number of bits used to store each of the weights",
+      "The temperature"
     ],
     "correct": 1,
-    "explanation": "Mean error for int4-per-tensor is 0.775 -- larger than the median weight. Granularity of the scale, not bit count alone, is the main quality knob, and it costs ~0.006% overhead here. Production formats use per-group scales for the same reason."
+    "explanation": "One scale for a whole matrix lets a single outlier ruin everything. One scale per 32 weights keeps the damage local."
   },
   {
     "stage": "post",
-    "question": "A 7B model in int4 occupies 3.5 GB. At an assumed 100 GB/s memory bandwidth, what is the single-user tokens/second ceiling, and why does output cosine (0.98) matter more than weight error?",
+    "question": "A format stores 32 weights at 4 bits each plus one 16-bit scale. How many bits does each weight really take?",
     "options": [
-      "About 28.6 tok/s (100 GB/s / 3.5 GB per token). Cosine matters because downstream softmax consumes relative logits of matvec outputs; if output direction is preserved, behavior mostly survives even though every weight moved",
-      "About 7 tok/s, unchanged by quantization",
-      "About 28.6 tok/s, set by network bandwidth",
-      "Unbounded, because int4 removes the need to read weights"
+      "4",
+      "4.25",
+      "5",
+      "4.5"
+    ],
+    "correct": 3,
+    "explanation": "32 x 4 + 16 = 144 bits, and 144 / 32 = 4.5. That is why a 7B 'Q4_0' file is about 3.9 GB rather than 3.5."
+  },
+  {
+    "stage": "post",
+    "question": "After quantizing to int4, the top answer is still right in all your spot checks. Why is that not enough?",
+    "options": [
+      "The odds behind it may be much worse, which shows up when sampling and in rare cases",
+      "int4 models change their answers over time",
+      "Spot checks only work for int8, because int4 output cannot be compared with the original",
+      "The file may be larger than before"
     ],
     "correct": 0,
-    "explanation": "Each token still reads nearly all weights once; quantization shrinks what 'all weights' weighs. Output-direction fidelity (cosine 0.9799 for int4-per-row vs 0.6634 per-tensor) explains why quantized models remain usable: errors average over thousands of weights per output."
+    "explanation": "In the lesson, 'Thursday' stayed on top while its odds fell from 80% to 44% and 'Friday' rose from 6% to 30%. Compare scores on a proper test set, and look hardest at the rare cases."
   },
   {
     "stage": "post",
-    "question": "Your team downloads a 4-bit model file and it loads fine but answers noticeably worse. Name two silent failure candidates quantization introduces:",
+    "question": "Why does a quantized model still work when nearly every weight has changed a little?",
     "options": [
-      "Too much RAM and a slow disk",
-      "A per-tensor (or too-coarse) scale letting outliers crush precision, and packing/offset bugs (bias, nibble order) that corrupt values without crashing -- both invisible until evals/perplexity are compared against fp16",
-      "The tokenizer changed and the temperature is wrong",
-      "Quantization always degrades quality equally, so nothing can be diagnosed"
+      "The errors are noticed and corrected by the layers that were left unquantized",
+      "Softmax ignores errors below 1%",
+      "Small rounding errors go in both directions, so they do not pile up",
+      "Only unused weights are changed"
     ],
-    "correct": 1,
-    "explanation": "Quantization failures are quality bugs, not crashes: coarse scales (toy: rel. err 0.762) and packing mismatches both pass a load test. The defense is the Part B checklist -- know the granularity, verify round-trips, and gate on held-out perplexity/task evals before serving."
+    "correct": 2,
+    "explanation": "Each output adds up hundreds of products. Scattered errors partly cancel, so a 14% error in the weights stays about 14% in the output instead of growing. But it does not vanish either: a bad scale that gives a 76% error in the weights gives about the same in the answer."
   }
 ]
