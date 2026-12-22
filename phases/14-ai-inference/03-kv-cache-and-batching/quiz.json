@@ -1,50 +1,62 @@
 [
   {
     "stage": "check",
-    "question": "What does the KV cache store, and what does it save?",
+    "question": "With a KV cache, what must be computed when one new token is added?",
     "options": [
-      "It stores final answers so identical prompts return instantly",
-      "It stores each token's key and value vectors (per layer) the first time they are computed, so decode steps only compute K/V for the newest token instead of recomputing all previous ones. Same probabilities, far less computation, more memory",
-      "It stores the weights in a faster format",
-      "It stores user prompts for training"
+      "Keys and values for every token again",
+      "Only the attention scores, no keys or values",
+      "Nothing at all, because the finished answer is already stored in the cache",
+      "The new token's key and value, and its scores against the stored keys"
     ],
-    "correct": 1,
-    "explanation": "Once computed, token j's K/V never change as generation proceeds, so caching them is exact, not an approximation. In the toy run (20-token prompt, 30 generated): naive computes 1,035 K/V vectors, cached computes 50, a 20.7x cut that grows quadratically with length. Attention reads are essentially unchanged; the saving is recomputation, paid for in memory."
+    "correct": 3,
+    "explanation": "Old keys and values never change, so they are read from the cache. Only the newest token needs its own key, value and row of scores."
   },
   {
     "stage": "check",
-    "question": "Why is decode bandwidth-bound while prefill is compute-bound?",
+    "question": "The first word takes 6 seconds to appear, then text flows quickly. Where do you look first?",
     "options": [
-      "Prefill processes all prompt tokens in parallel in large matmuls, so arithmetic throughput is the limit. Decode produces one token per step per sequence, so the hardware mostly streams the full weights from memory once per token -- Lesson 01's bill",
-      "Decode is slower because of network latency",
-      "Prefill uses the KV cache, decode does not",
-      "They are the same regime; the split is only historical"
+      "Decode speed and memory bandwidth",
+      "Prefill time and the queue",
+      "The sampling settings",
+      "The size of the vocabulary"
+    ],
+    "correct": 1,
+    "explanation": "Time to first token is queueing plus prefill. Decode only affects how fast the words come after that, and here it is fine."
+  },
+  {
+    "stage": "post",
+    "question": "Two 7B models have the same number of weights, but one needs 9 times more memory per chat. Which config value explains most of that?",
+    "options": [
+      "num_key_value_heads",
+      "vocab_size",
+      "intermediate_size",
+      "num_attention_heads"
     ],
     "correct": 0,
-    "explanation": "Prefill: n known tokens, one parallel operation over all of them. Decode: token N+1 is unknowable until step N finishes, so each step is a small matrix-vector product whose cost is dominated by reading the weights. TTFT is mostly prefill (plus queueing); tokens/second is decode's bandwidth story."
+    "explanation": "The cache stores one key and one value per KV head. Models that let several query heads share a KV head need far less: 512 KiB per token against 56 KiB in the lesson's table."
   },
   {
     "stage": "post",
-    "question": "A 32-layer, d_model=4096 model in fp16 serves 32 concurrent sequences with 8,000-token contexts. Roughly how much KV-cache memory is that, using 0.5 MiB per token?",
+    "question": "You go from 1 user to 32 users per batch. In the simple model of this lesson, what happens to each user's speed?",
     "options": [
-      "About 4 GiB, the same as one sequence",
-      "About 125 GiB (32 x 8,000 x 0.5 MiB), on top of the weights -- usually the real capacity limit",
-      "About 14 GiB, equal to the weights",
-      "About 0.5 MiB total, because the cache is shared across users"
+      "It becomes 32 times faster",
+      "It becomes 32 times slower, because the users share the machine",
+      "It stays the same, while total output grows 32 times",
+      "It doubles"
     ],
-    "correct": 1,
-    "explanation": "KV bytes = layers x 2 x tokens x d_model x bytes-per-value = 32 x 2 x 4096 x 2 bytes per token, about 0.5 MiB. At 8k context one sequence is 3.91 GiB; 32 sequences are 125.0 GiB. Prefix sharing can deduplicate identical prefixes, but distinct conversations do not share cache."
+    "correct": 2,
+    "explanation": "One read of the weights now produces a token for everyone. Each stream still gets one token per step. In reality, extra arithmetic and cache reads slow everyone down at some batch size."
   },
   {
     "stage": "post",
-    "question": "In the slot simulation (max_batch=3), request 5 arrived at tick 9 and was admitted at tick 27. What does that 18-tick wait represent operationally?",
+    "question": "Every request starts with the current time, followed by the same 2,000-token system prompt. Why does prefix caching not help?",
     "options": [
-      "Prefill time for its 35-token prompt",
-      "Queueing delay for a decode slot: all 3 slots were busy with earlier requests. Admission wait lands directly in time-to-first-token, which is why engines use continuous (per-step) admission instead of static batches",
-      "A network timeout retry",
-      "KV cache eviction cost"
+      "System prompts cannot be cached, since every provider treats them as private",
+      "The time changes, so everything after it counts as new",
+      "2,000 tokens is too short to cache",
+      "Prefix caching only works during decode"
     ],
     "correct": 1,
-    "explanation": "This is Phase 9 queueing in inference clothes: arrivals contend for a fixed number of concurrent slots, and waiting time is part of perceived latency. Continuous batching frees a slot the tick a sequence finishes; static batching would hold slots until the longest sequence in the batch finished, worsening waits."
+    "explanation": "A cached prefix is reusable only up to the first difference, and here that is in the first line. Move the time to the end and nearly the whole prompt can be shared."
   }
 ]

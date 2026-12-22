@@ -1,251 +1,293 @@
 # KV Cache and Batching: Prefill and Decode
 
-> Compute each token's K once, cache it forever, then make one read of the weights serve every user at once.
+> Same model, same text, same laptop: 68 seconds without a cache, 11 seconds with one.
 
 ## The Problem
 
-Lesson 02 ended with an embarrassment: generating token *N* re-ran the
-forward pass over tokens 1..N−1, whose embeddings, queries, keys, and
-values are *identical* to what they were in the previous step. The only
-genuinely new computation per step is the new token's. Everything else is
-recomputation, quadratic waste hiding in plain sight.
+We asked a real 135M-parameter model to continue "The capital of France is" by six
+tokens, twice. The first run works the way Lesson 02's loop does: for each new token,
+push the whole sentence through again. The second keeps what it already computed.
 
-Production engines remove that waste twice over. First, they **cache**
-each token's key and value vectors the moment they are computed, so
-decode steps only compute the newest token. Second, they **batch**:
-many users' decode steps are fused into one engine step, so the
-14 GB weight read from Lesson 01's bill serves a token for *every*
-sequence in the batch, not just one. This lesson counts both savings
-exactly, prices the cache in bytes, and simulates the scheduler that
-keeps slots full.
+```console
+The capital of France is the capital of the country.
+prompt 5 tokens, first token after 8.8 s; 5 more in 68.3 s; 45 token-passes through the model
+The capital of France is the capital of the country.
+prompt 5 tokens, first token after 8.8 s; 5 more in 11.0 s; 10 token-passes through the model
+```
+
+The words are identical. The slow run made 45 trips through the model, the fast one 10.
+Look at the slow one again: to add the sixth token it re-read "The capital of France is"
+for the sixth time, and got the same numbers it got the other five times.
+
+That is the first half of this lesson. The second half is about the 14 GB of weights
+that a 7B model reads for every token (Lesson 01). If eight people are waiting, can one
+read serve all eight? It can, and that is why AI APIs are affordable at all.
 
 ## The Concept
 
-### Prefill and decode are different regimes
+### The KV cache: remember, do not recompute
 
-Inference splits into two phases with opposite bottlenecks:
+In attention, each new token compares its **query** with the **keys** of all earlier
+tokens and collects their **values** (Lesson 02). The causal mask guarantees that
+earlier keys and values never change. So compute each token's K and V once, append them
+to a list, and read the list from then on. That list is the **KV cache**.
 
-- **Prefill** processes the prompt tokens. They are all known upfront,
-  so they can be computed in parallel, one big matrix operation over
-  the whole prompt. Compute-bound, fast per token, and it produces the
-  first output token plus every K/V vector for the prompt.
-- **Decode** generates one token at a time, sequentially, because each
-  token depends on the last. One token per step means the hardware
-  mostly streams weights from memory (Lesson 01's bill). Bandwidth-bound,
-  slow per token.
+Here is the work one attention layer does, counted exactly:
 
-Time-to-first-token (**TTFT**) is dominated by prefill (and queueing);
-tokens-per-second after that is decode's story. Any serious inference
-latency discussion starts by asking which regime hurts.
-
-### The KV cache trades memory for recomputation
-
-In attention, token *i*'s output depends on keys/values of *all* tokens
-up to *i*, but once computed, the K/V of token *j* never change as
-generation proceeds; only new tokens get new K/V. So an engine stores
-them: the **KV cache**, per layer, per token, two vectors (K and V).
-If you have met **memoization** in CS1 (remember a function's result
-instead of recomputing it), the KV cache is that exact idea at
-datacenter scale: never compute the same token's K/V twice. The only
-new ingredient is the price, measured in gigabytes below.
-
-```text
-  prompt=20 tokens, generated=30 tokens
-  naive : K/V vectors computed = 1035   attention reads = 1035
-  cached: K/V vectors computed = 50   attention reads = 1065
-  caching cut K/V computation by 20.7x here
+```console
+== 1 · GENERATING TOKENS, WITH AND WITHOUT A CACHE ==
+  work done by ONE attention layer, prompt = 20 tokens
+   generated           K/V computed           attention scores
+      tokens    no cache      cache        no cache      cache
+           1          20         20             210        210       1x / 1x less
+          10         245         29           3,165        435       8x / 7x less
+          30       1,035         49          19,495      1,225      21x / 16x less
+         300      50,850        319       5,459,950     51,040     159x / 107x less
+        1000     519,500      1,019     176,866,500    519,690     510x / 340x less
+  Row 1 is identical: the first token is pure prefill, and a
+  cache cannot help before there is anything in it.
 ```
 
-At toy scale: 20.7× fewer K/V computations. The attention *reads* are
-essentially unchanged (each step still attends over the whole cached
-context), the cache deletes recomputation, not attention. In exchange
-it costs memory, and the bill is linear in everything:
+Without a cache, a 1,000-token answer computes half a million key-value pairs. With it,
+1,019. And the longer the answer, the wider the gap. The saving comes in two parts:
+fewer keys and values, *and* fewer attention scores, because only the newest token needs
+its row of scores.
+
+Look at the 1,019 as well. The prompt was 20 tokens and the answer 1,000, so why not
+1,020? Because the last token is never fed back in. Nobody asks what comes after it.
+
+### Two phases: prefill and decode
+
+The cache splits every request into two jobs that behave differently:
+
+| | Prefill | Decode |
+|---|---|---|
+| Works on | the prompt, all of it known | one new token at a time |
+| Can run in parallel | yes, all prompt tokens at once | no, each needs the last |
+| Limited by | arithmetic | reading weights from memory |
+| User feels it as | the wait before the first word | how fast words appear |
+| Measured as | **TTFT**, time to first token | **TPOT**, time per output token |
+
+So "the model is slow" is two different complaints. A long pause and then a fast stream
+means prefill or a queue. An instant start and a crawl means decode. They have different
+fixes.
+
+(Our Python script feeds the prompt one token at a time, so its prefill is not faster
+per token. A GPU engine does the whole prompt in a few large matrix multiplies.)
+
+### The price: the cache lives in the same memory as the weights
+
+Every token in the conversation leaves behind a key and a value in every layer:
 
 ```text
-KV bytes = layers × 2 (K and V) × tokens × d_model × bytes-per-value
+bytes per token = layers x 2 x KV heads x numbers per head x bytes per number
+
+Mistral-7B:       32  x 2 x    8     x       128        x   2   = 131,072 = 128 KiB
 ```
 
-For a 32-layer, d=4096 model in fp16 that is ~0.5 MiB **per token**: 
-62.5 GiB for a single 128k-token context, 125 GiB for 32 concurrent 8k
-conversations, on top of the 14 GB of weights. On real hardware the KV
-cache, not the weights, is usually what caps concurrent users. Capacity
-planning for inference means budgeting tokens-in-flight × per-token KV
-bytes the way Phase 12 budgets database connections.
+One token of text is about 4 bytes. In the cache it takes 128 KiB, some thirty thousand
+times more. Now compare models:
 
-Two refinements worth naming now: **prefix caching** (identical prompt
-prefixes, a system prompt, a shared document, reuse one cached K/V
-rather than recomputing per user) and **PagedAttention**-style block
-allocation (vLLM tracks KV in fixed-size blocks, so variable-length
-contexts don't fragment GPU memory the way malloc would). Both are
-memory management, Phase 4 style, applied to vectors.
+```console
+== 2 · THE PRICE: BYTES PER TOKEN OF CONTEXT ==
+  model                        layers KV heads  per token   8k chat   32 x 8k
+  7B, every head its own K/V       32       32    512 KiB  3.91 GiB 125.0 GiB
+  Mistral-7B-v0.3                  32        8    128 KiB  0.98 GiB  31.2 GiB
+  Qwen2.5-7B                       28        4     56 KiB  0.43 GiB  13.7 GiB
+  SmolLM2-135M                     30        3     22 KiB  0.17 GiB   5.5 GiB
+  The three 7B models are 9x apart. The KV head count in config.json
+  decides how many users fit, and no model name mentions it.
+```
 
-And when the cache budget *runs out* mid-generation, the engine must do
-something observable, never silent: reject new requests, **preempt** a
-running sequence (discard its KV cache and recompute it later, correct
-but expensive), or truncate the oldest context. Each trades latency,
-cost, and quality differently, and each needs a metric (Lesson 06's
-outcome counters include this family).
+Three models of the same size, and the middle column is what separates them. In the
+original design every attention head keeps its own keys and values. **Grouped-query
+attention** (GQA) lets several query heads share one set. Mistral has 32 query heads
+sharing 8 sets, Qwen2.5 has 28 sharing 4. The effect is on your hardware bill: 32 chats
+of 8,000 tokens need 125 GiB in the old design and 13.7 GiB in Qwen's.
 
-### Batching amortizes the weight read
-
-Decode is bandwidth-bound: each step costs one read of all weights.
-If eight users wait, serving them one at a time reads the weights eight
-times per round of tokens. Fused into one batch, the same read produces
-one token for each of the eight. The code's arithmetic, at Lesson 01's
-assumed 100 GB/s:
+So before you promise a number of users, open `config.json`, find `num_key_value_heads`,
+and do this sum:
 
 ```text
-  one request at a time        engine steps= 400  weights read=  5,600 GB  min time =  56.0 s
-  8 requests batched together  engine steps=  50  weights read=    700 GB  min time =   7.0 s
+users at once = (GPU memory - weights - some headroom) / (tokens per chat x bytes per token)
+
+80 GB card, Mistral-7B in fp16 (14.5 GB), 5 GB headroom, 8,000-token chats:
+(80 - 14.5 - 5) GB / (8,000 x 131,072 B) = 60.5 GB / 1.05 GB = 57 users
 ```
 
-Same 400 tokens, 8× less weight traffic. Batching does not speed up any
-individual token's arithmetic, it makes the *memory* cost per token
-fall with batch size, until compute or cache memory becomes the binding
-constraint instead. This is Phase 4's buffer pool and Phase 9's queueing
-theory wearing new clothes: utilization up, per-unit cost down, latency
-per request traded against total throughput. Which side of that trade
-you want is a product decision with an SLO attached (Lesson 06).
+When the cache fills up, an engine has to do something: make new requests wait, or evict
+a running one and rebuild its cache later. Both show up as latency spikes under load.
 
-### Continuous batching: slots that free mid-stream
+### Batching: one read, a token for everybody
 
-The naive batch waits for its slowest member: a request that finishes in
-5 tokens idles its slot until the 50-token member finishes. **Continuous
-batching** (iteration-level scheduling) fixes the shape: the engine runs
-step by step, and the moment a sequence finishes or a new request
-arrives, the batch composition changes, slots are admitted and released
-per step, not per batch. (Picture a quiet reading room with fixed
-seats: readers swap out the moment they finish, newcomers take free
-chairs immediately. Continuous batching is that room, with tokens as
-the reading.) The simulator in this lesson runs exactly that
-discipline (max 3 concurrent sequences, FIFO admission):
+Reading 14 GB of weights to produce one token for one person is wasteful. If eight
+people are waiting, read the weights once and advance all eight:
 
-```text
-   req  arrival  admitted  finished  wait
-     2        1         1         8     0
-     0        0         0        11     0
-     4        5        12        26     7
-     3        2         9        28     7
-     1        0         0        29     0
-     5        9        27        36    18
-  engine steps: 37; slot utilization: 86% of 3 slots; mean admission wait 5.3 ticks
+```console
+== 3 · BATCHING: ONE WEIGHT READ, ONE TOKEN FOR EVERYBODY ==
+  7B in fp16 at 100 GB/s, 50 tokens per user
+   users  steps  weights read    time   per user   all users
+       1     50        700 GB   7.0 s    7.1/s        7/s
+       8     50        700 GB   7.0 s    7.1/s       57/s
+      32     50        700 GB   7.0 s    7.1/s      229/s
+  Each user still sees 7 tokens/second. The machine produces 32
+  times more. This counts weight reads only: arithmetic and KV
+  reads grow with the batch and end the free lunch eventually.
 ```
 
-Read the waits: request 5 arrived at tick 9 and waited 18 ticks for a
-slot, that wait is queueing delay (Phase 9's Little's Law again), and
-it is part of TTFT. Engines also interleave prefill chunks of new
-arrivals with ongoing decode so one long prompt cannot stall everyone's
-next token, the scheduling gets genuinely intricate from here, but the
-primitives are the ones in the table: slots, arrivals, per-step
-admission.
+Read the two right-hand columns. Nobody's stream got faster. The machine as a whole got
+32 times more done, so each token costs a fraction of what it did. It is a bus instead
+of a taxi: your trip is no quicker, but the fare is.
+
+The limit is real, though. Each extra user adds arithmetic, and adds a cache that must
+be read too. At some batch size those take over and everyone's stream slows down.
+
+### Continuous batching: do not wait for the slowest passenger
+
+The simple way to batch is to take whoever is waiting, up to three, run them until all
+have finished, then take the next group. But answers have different lengths. If one
+needs 8 tokens and another 30, the short one's seat stays empty for 22 steps while
+people queue outside.
+
+**Continuous batching** changes the group after every single token. The moment one
+request finishes, the next one takes its slot. Same six requests, both ways:
+
+```console
+== 4 · SIX REQUESTS, THREE SLOTS, TWO SCHEDULERS ==
+  static       60 ticks, slots 53% busy, mean wait 20.5 ticks
+  continuous   37 ticks, slots 86% busy, mean wait 5.3 ticks
+    req  arrives  tokens  static wait  continuous wait
+      0        0      12            0                0
+      1        0      30            0                0
+      2        1       8           29                0
+      3        2      20           28                7
+      4        5      15           25                7
+      5        9      10           41               18
+```
 
 ```svg
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 320" width="100%" style="max-width:720px" role="img" aria-label="Prefill and decode. Prefill computes keys and values for all prompt tokens in parallel and stores them in the KV cache. Each decode step computes keys and values for only the newest token, attends over the whole cache, and appends the new vectors. With continuous batching several sequences decode in the same engine step, and finished slots admit new requests.">
-  <defs>
-    <marker id="p14c-ar" markerWidth="9" markerHeight="9" refX="6" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6 Z" fill="currentColor"/></marker>
-  </defs>
-  <text x="380" y="26" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, monospace" font-size="14" font-weight="700" fill="currentColor">Prefill fills the cache once; decode extends it one token per step</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 350" width="100%" style="max-width:720px" role="img" aria-label="Two timelines of three slots. Static batching takes 60 ticks and leaves long gaps after short requests finish. Continuous batching fills each gap with the next request at once and finishes in 37 ticks.">
   <g font-family="'JetBrains Mono', ui-monospace, monospace" font-size="13" fill="currentColor">
-    <rect x="30" y="60" width="220" height="56" rx="8" fill="#c94a12" fill-opacity="0.12" stroke="#c94a12" stroke-width="1.7"/>
-    <text x="140" y="84" text-anchor="middle">prefill (parallel)</text>
-    <text x="140" y="103" text-anchor="middle" fill-opacity="0.7">all prompt tokens at once</text>
-    <rect x="300" y="60" width="200" height="56" rx="8" fill="#0fa07f" fill-opacity="0.12" stroke="#0fa07f" stroke-width="1.7"/>
-    <text x="400" y="84" text-anchor="middle">KV cache</text>
-    <text x="400" y="103" text-anchor="middle" fill-opacity="0.7">per token, per layer</text>
-    <rect x="550" y="60" width="190" height="56" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="645" y="84" text-anchor="middle">decode step</text>
-    <text x="645" y="103" text-anchor="middle" fill-opacity="0.7">1 token · attend all</text>
-    <line x1="254" y1="88" x2="290" y2="88" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14c-ar)"/>
-    <line x1="504" y1="88" x2="540" y2="88" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14c-ar)"/>
-    <path d="M645,116 L645,150 L400,150 L400,122" fill="none" stroke="currentColor" stroke-width="1.7" marker-end="url(#p14c-ar)"/>
-    <text x="562" y="170" text-anchor="middle" fill-opacity="0.7">append new K,V</text>
-    <rect x="60" y="150" width="300" height="60" rx="8" fill="currentColor" fill-opacity="0.08" stroke="currentColor" stroke-width="1.7"/>
-    <text x="210" y="176" text-anchor="middle">batch slots: seq A · seq B · seq C</text>
-    <text x="210" y="196" text-anchor="middle" fill-opacity="0.7">one engine step = 1 token for each</text>
-    <text x="380" y="262" text-anchor="middle" fill-opacity="0.7">finished slot -> admit next arrival (continuous batching)</text>
+    <text x="380" y="22" text-anchor="middle" font-size="14" font-weight="700">Same six requests, same three slots</text>
+    <text x="60" y="50" font-weight="700">static: 60 ticks</text>
+    <rect x="60" y="60" width="130" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="125" y="78" text-anchor="middle">0</text>
+    <rect x="60" y="92" width="328" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="224" y="110" text-anchor="middle">1</text>
+    <rect x="390" y="60" width="86" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="433" y="78" text-anchor="middle">2</text>
+    <rect x="390" y="92" width="218" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="499" y="110" text-anchor="middle">3</text>
+    <rect x="390" y="124" width="163" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="472" y="142" text-anchor="middle">4</text>
+    <rect x="610" y="60" width="108" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="664" y="78" text-anchor="middle">5</text>
+    <text x="50" y="78" text-anchor="end" fill-opacity="0.75">1</text><path d="M60 88 L720 88" stroke="currentColor" stroke-opacity="0.3" stroke-width="1"/>
+    <text x="50" y="110" text-anchor="end" fill-opacity="0.75">2</text><path d="M60 120 L720 120" stroke="currentColor" stroke-opacity="0.3" stroke-width="1"/>
+    <text x="50" y="142" text-anchor="end" fill-opacity="0.75">3</text><path d="M60 152 L720 152" stroke="currentColor" stroke-opacity="0.3" stroke-width="1"/>
+    <text x="60" y="195" font-weight="700">continuous: 37 ticks</text>
+    <rect x="60" y="205" width="130" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="125" y="223" text-anchor="middle">0</text>
+    <rect x="60" y="237" width="328" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="224" y="255" text-anchor="middle">1</text>
+    <rect x="71" y="269" width="86" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="114" y="287" text-anchor="middle">2</text>
+    <rect x="159" y="269" width="218" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="268" y="287" text-anchor="middle">3</text>
+    <rect x="192" y="205" width="163" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="274" y="223" text-anchor="middle">4</text>
+    <rect x="357" y="205" width="108" height="26" rx="4" fill="#0fa07f" fill-opacity="0.18" stroke="#0fa07f" stroke-width="1.5"/><text x="411" y="223" text-anchor="middle">5</text>
+    <text x="50" y="223" text-anchor="end" fill-opacity="0.75">1</text><path d="M60 233 L467 233" stroke="currentColor" stroke-opacity="0.3" stroke-width="1"/>
+    <text x="50" y="255" text-anchor="end" fill-opacity="0.75">2</text><path d="M60 265 L467 265" stroke="currentColor" stroke-opacity="0.3" stroke-width="1"/>
+    <text x="50" y="287" text-anchor="end" fill-opacity="0.75">3</text><path d="M60 297 L467 297" stroke="currentColor" stroke-opacity="0.3" stroke-width="1"/>
+    <text x="380" y="330" text-anchor="middle" fill-opacity="0.75">each row is a slot, each box a request; empty space is paid for and unused</text>
   </g>
 </svg>
 ```
 
-## Build It
+23 fewer steps and a quarter of the waiting, with no change to the model and no new
+hardware. Request 2 shows it best. It only wants 8 tokens. Under static batching it
+waits 29 steps for a seat; under continuous batching it starts immediately.
 
-[`code/kv_cache_batching.py`](code/kv_cache_batching.py) has no model at
-all, deliberately. Sections 1–2 count operations and bytes for a fake
-K/V function (`kv_for(token, pos)`), which isolates the lesson's claims
-from any particular weights: recomputation vs caching is arithmetic,
-not modeling. Section 3 is Lesson 01's bandwidth bill with a batch
-dimension. Section 4 is a 25-line scheduler: FIFO waiting room, slot
-cap, one token per active sequence per tick, admission on arrival.
+### Shared prompts: the cheapest token is one already cached
 
-The cached decode loop, the whole trick, is this:
+If a thousand users all start with the same 2,000-token system prompt, their first 2,000
+cache entries are identical. **Prefix caching** stores them once and starts everyone
+from there. It is also why providers charge much less for cached input.
 
-```python
-for p, t in enumerate(prompt):          # prefill: compute + store all
-    cache_kv.append(kv_for(t, p))
-for step in range(new_tokens):          # decode: compute + store ONE
-    t = cache_tok[-1] + 1
-    cache_kv.append(kv_for(t, len(cache_tok)))
-    cached_attn_reads += len(cache_kv)  # attend over everything cached
+It only works from the start of the prompt, and only up to the first difference. This
+prompt can never be shared:
+
+```text
+Current time: 14:02:31. You are a helpful assistant for Palm Street Cafe. <2,000 more tokens>
 ```
 
-Run it:
+The clock changes every second, so everything after it is new. Move it to the end and
+nearly the whole prompt is reusable. That is a one-line change to a prompt template that
+can remove most of the prefill cost.
+
+## Build It
+
+[`code/kv_cache_batching.py`](code/kv_cache_batching.py) counts the work rather than
+running a model, so every number is exact. The whole cache is the difference between
+starting from `have` and starting from zero:
+
+```python
+for _ in range(new_tokens):
+    start = have if cached else 0          # naive starts from zero
+    for position in range(start, length):
+        kv += 1                            # compute this K and V
+        scores += position + 1             # look at itself + everything before
+    have = length
+    length += 1                            # the picked token joins
+```
+
+The scheduler is just as short, and the two policies differ by one condition:
+
+```python
+if continuous or not active:               # static waits for an empty bus
+    while waiting and len(active) < MAX_BATCH and waiting[0][1] <= tick:
+        ...                                # admit the next request
+```
 
 ```bash
 python3 phases/14-ai-inference/03-kv-cache-and-batching/code/kv_cache_batching.py
 ```
 
-```console
-== 1 · DECODE: RECOMPUTE EVERYTHING vs CACHE K/V ONCE ==
-  prompt=20 tokens, generated=30 tokens
-  naive : K/V vectors computed = 1035   attention reads = 1035
-  cached: K/V vectors computed = 50   attention reads = 1065
+**Change one thing.** Give all six requests in `ARRIVALS` the same output length, 15.
+Static batching improves from 53% busy to 67%, because nobody is waiting for a slow
+neighbour any more. Uneven answers were a large part of its problem. Continuous batching
+still wins (31 ticks against 45), because it also does not make late arrivals wait for a
+whole batch.
 
-== 2 · THE CACHE IS MEMORY: BYTES = LAYERS x 2(K,V) x TOKENS x d x BYTES ==
-    128,000 tokens in context ->   62.50 GiB of KV cache  (one sequence)
-  32 concurrent sequences at 8k context: 125.0 GiB
+To repeat the opening measurement with the real model (the slow one takes over a
+minute):
 
-== 4 · CONTINUOUS BATCHING: SLOTS, ARRIVALS, WAIT TIMES ==
-  engine steps: 37; slot utilization: 86% of 3 slots; mean admission wait 5.3 ticks
+```bash
+S=phases/14-ai-inference/08-model-formats-and-running-locally/code/real_model.py
+python3 $S generate "The capital of France is" -n 6
+python3 $S generate "The capital of France is" -n 6 --no-cache
 ```
-
-Notice what did *not* change between naive and cached: attention reads.
-The cache is not an approximation, it returns identical K/V values,
-because it stores the very vectors naive recomputes. (Floating-point
-non-determinism in parallel reductions can make results differ in the
-last bits at production scale; the algorithm is exact. The cached run's
-1,065 reads vs naive 1,035 differ only by counting convention, cached
-decode also attends to the just-appended token; the comparison that
-matters is computation: 50 vs 1,035.)
 
 ## Use It
 
-| Toy (this lesson) | Production equivalent |
+| In the toy | In production |
 |---|---|
-| `kv_for` recomputed per step | Naive re-encoding, what a careless loop over Lesson 02's `forward()` does |
-| `cache_kv` list, append per token | The KV cache in vLLM / TensorRT-LLM / llama.cpp, often paged in blocks (PagedAttention) |
-| Prefill loop over the prompt | Engine prefill: parallel, compute-bound; chunked prefill interleaves it with other users' decode |
-| 8 requests sharing one weight read | Continuous batching in the serving engine; scheduler admits/frees per step |
-| Slot scheduler with waits | The engine's scheduler plus your gateway's admission control (Lesson 06), queueing delay lands directly in TTFT |
-| Per-token KV byte formula | Capacity math: max concurrent tokens = (GPU memory − weights) / KV bytes per token |
+| A Python list of keys and values | Fixed-size blocks handed out like memory pages (**PagedAttention**, in vLLM), so chats of any length fit without gaps |
+| `MAX_BATCH = 3` | `--max-num-seqs`, plus a limit on total cached tokens |
+| Requests join after any step | The same, with long prompts processed in chunks so they do not freeze everyone else's stream |
+| Not shown | Prefix caching: on by default in some engines, a flag in others. Check yours |
+| Not shown | Separate machines for prefill and decode at large scale, since they want different hardware |
 
-One production subtlety the toy abstracts away: prefill and decode want
-different things from the hardware (parallel compute vs sequential
-bandwidth), and a long prefill can stall decode for everyone. Engines
-therefore chunk prefills and even split prefill/decode onto different
-GPUs (disaggregated serving). The primitives stay the ones counted here:
-cache bytes, weight reads, slots, and waits.
+Watch four numbers on a real engine: TTFT, time per output token, how full the KV cache
+is, and how many requests are waiting. A full cache with a growing queue means you are
+out of memory, not out of compute, and a faster chip will not help.
 
 ## Ship It
 
-The artifact is a capacity checklist:
-[`outputs/checklist-kv-capacity.md`](../outputs/checklist-kv-capacity.md), the KV-byte formula with worked numbers, the batching amortization
-table, and the slot/queue questions to ask before blaming the model for
-latency. Every number in it is a number this lesson's code printed.
+[`outputs/checklist-kv-capacity.md`](../outputs/checklist-kv-capacity.md) turns this
+into a sizing sheet: bytes per token, users per card, and what to check before blaming
+the model for latency.
 
 ## Key takeaways
 
-- **Prefill is parallel and compute-bound; decode is sequential and bandwidth-bound.** TTFT comes from the first, tokens-per-second from the second.
-- **The KV cache stores each token's K/V once** (per layer), cutting K/V computation from O(n²) total to O(n), at a memory cost of layers × 2 × tokens × d_model × bytes-per-value. It changes no probabilities.
-- **Cache memory, not weights, usually caps concurrency**: 32 layers × d=4096 × fp16 ≈ 0.5 MiB per token, before batching multiplies it by every live sequence.
-- **Batching amortizes the weight read**: B sequences per step means B tokens per full read of the weights, throughput up, per-request latency traded against it (Phase 9's bargain, again).
-- **Continuous batching** admits/frees slots per step as sequences finish and arrive; the wait for a slot is queueing delay and belongs in your TTFT budget.
+- **The KV cache stores each token's key and value once.** Same output, 68 s down to 11
+  s on a real model, and the gap grows with length.
+- **Prefill and decode are different problems.** A slow first word and slow words after
+  it have different causes.
+- **The cache is paid for in GPU memory.** Check `num_key_value_heads`: models of the
+  same size differ by 9x.
+- **Batching does not speed up your stream.** It makes one read of the weights serve
+  everyone.
+- **Continuous batching refills a slot the moment it frees.** 60 steps became 37 for the
+  same work.
+- **Put the changing parts of a prompt last**, so the rest can be shared.
